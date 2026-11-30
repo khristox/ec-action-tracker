@@ -15,8 +15,10 @@
           <!-- Header -->
           <tr>
             <td style="background:{{ primary_color }};padding:28px 32px;color:#ffffff;text-align:center;">
-              {% if logo_url %}
-              <img src="{{ logo_url }}" alt="{{ project_name|e }}" style="max-height:48px;margin-bottom:14px;">
+              {% if logo_cid or logo_url %}
+              <img src="{% if logo_cid %}cid:{{ logo_cid }}{% else %}{{ logo_url }}{% endif %}"
+                   alt="{{ project_name|e }}" height="48"
+                   style="display:block;margin:0 auto 14px;border:0;height:48px;width:auto;background:#ffffff;padding:6px 10px;border-radius:6px;">
               {% endif %}
               <h1 style="margin:0;font-size:22px;">&#9203; {{ header_title|e }}</h1>
               <p style="margin:8px 0 0;font-size:14px;opacity:0.9;">{{ header_subtitle|e }}</p>

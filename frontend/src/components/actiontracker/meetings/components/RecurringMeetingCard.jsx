@@ -23,6 +23,7 @@ import AccessTimeIcon from '@mui/icons-material/AccessTime';
 import AssignmentIcon from '@mui/icons-material/Assignment'; // ✅ Added
 import Close from '@mui/icons-material/Close';
 import api from '../../../../services/api';
+import AddTaskIcon from '@mui/icons-material/AddTask';
 import { formatDate, getRecurrenceDescription } from '../utils/helpers';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -65,7 +66,7 @@ const InfoIconBox = ({ children, bgcolor, color, size = 30 }) => (
 );
 
 // ─── Mobile Detail Drawer ─────────────────────────────────────────────────────
-const MobileDetailDrawer = ({ open, onClose, meeting, onView, onEdit, onGenerate, status, locationLine, LocationIcon, timeRange, completionPct, totalGenerated, maxOccurrences, progressColor, createdDate, lastOccurrence, hasNext, isPaused, isCompleted, recurrenceInterval, onViewMeetingActions }) => {
+const MobileDetailDrawer = ({ open, onClose, meeting, onView, onEdit, onGenerate, status, locationLine, LocationIcon, timeRange, completionPct, totalGenerated, maxOccurrences, progressColor, createdDate, lastOccurrence, hasNext, isPaused, isCompleted, recurrenceInterval, onViewMeetingActions, onAddAction }) => {
   const theme = useTheme();
 
   const handleView = useCallback(() => {
@@ -90,6 +91,11 @@ const MobileDetailDrawer = ({ open, onClose, meeting, onView, onEdit, onGenerate
       onViewMeetingActions(meeting.id);
     }
   }, [onClose, onViewMeetingActions, meeting?.id]);
+
+  const handleAddAction = useCallback(() => {
+    onClose();
+    onAddAction?.(meeting);
+  }, [onClose, onAddAction, meeting]);
 
   return (
     <Drawer
@@ -262,10 +268,14 @@ const MobileDetailDrawer = ({ open, onClose, meeting, onView, onEdit, onGenerate
         )}
       </Box>
 
-      <Box sx={{ px: 2.5, py: 2, borderTop: '1px solid', borderColor: 'divider', bgcolor: 'background.paper', display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 1 }}>
+      <Box sx={{ px: 2.5, py: 2, borderTop: '1px solid', borderColor: 'divider', bgcolor: 'background.paper', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 1 }}>
         <Button variant="outlined" startIcon={<Edit />} onClick={handleEdit} fullWidth sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600 }}>Edit</Button>
         <Button variant="outlined" color="success" startIcon={<Add />} onClick={handleGenerate} disabled={!hasNext} fullWidth sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600 }}>Generate</Button>
         <Button variant="contained" endIcon={<ArrowForwardIcon />} onClick={handleView} fullWidth sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600 }}>View</Button>
+        <Button variant="outlined" startIcon={<AddTaskIcon />} onClick={handleAddAction} fullWidth
+          sx={{ borderRadius: 2, textTransform: 'none', fontWeight: 600 }}>
+          Add action
+        </Button>
       </Box>
     </Drawer>
   );
@@ -278,7 +288,8 @@ export const RecurringMeetingCard = ({
   onEdit,
   onGenerate,
   showStats = true,
-  onViewMeetingActions, // ✅ NEW PROP
+  onViewMeetingActions,
+  onAddAction // ✅ NEW PROP
 }) => {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
@@ -345,6 +356,11 @@ export const RecurringMeetingCard = ({
     onGenerate(meeting);
   };
 
+  const handleAddActionClick = (e) => {
+    if (e) e.stopPropagation();
+    onAddAction?.(meeting);
+  };
+
   // ✅ NEW: Handler for action counter (Desktop)
   const handleActionCounterClick = (e) => {
     e.stopPropagation();
@@ -378,6 +394,7 @@ export const RecurringMeetingCard = ({
     createdDate, lastOccurrence, hasNext, isPaused, isCompleted,
     recurrenceInterval,
     onViewMeetingActions, // ✅ Pass down to drawer
+    onAddAction, // ✅ Pass down to drawer
   };
 
   return (
@@ -605,6 +622,17 @@ export const RecurringMeetingCard = ({
                 <Tooltip title="Series completed">
                   <IconButton size="small" disabled sx={{ borderRadius: 1.5, p: 1 }}>
                     <CheckCircleIcon sx={{ fontSize: 20, opacity: 0.5 }} />
+                  </IconButton>
+                </Tooltip>
+              )}
+              {onAddAction && (
+                <Tooltip title="Add action to the current occurrence">
+                  <IconButton
+                    size="small"
+                    onClick={handleAddActionClick}
+                    sx={{ borderRadius: 1.5, p: 1, '&:hover': { bgcolor: alpha(theme.palette.primary.main, 0.1), color: 'primary.main' } }}
+                  >
+                    <AddTaskIcon sx={{ fontSize: 20 }} />
                   </IconButton>
                 </Tooltip>
               )}

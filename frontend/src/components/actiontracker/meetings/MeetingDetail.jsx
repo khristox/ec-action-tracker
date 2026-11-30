@@ -1432,7 +1432,8 @@ const MeetingDetail = () => {
               <TabPanel value={effectiveTabValue} index={2}>
                 <MeetingActionsList 
                   meetingId={id}
-                  recurringMeetingId={normalizedMeeting?.recurring_meeting_id} 
+                  recurringMeetingId={normalizedMeeting?.recurring_meeting_id}
+                  defaultScope="meeting"  // each occurrence has its own actions, so default to "meeting" scope 
                   meetingStatus={getStatusValue()} 
                   onRefresh={handleRefresh} 
                 />

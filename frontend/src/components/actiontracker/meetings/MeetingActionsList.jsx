@@ -35,6 +35,8 @@ import {
   useMediaQuery,
   Badge,
   LinearProgress,
+  ToggleButton,
+  ToggleButtonGroup,
 } from '@mui/material';
 import {
   Edit as EditIcon,
@@ -240,12 +242,15 @@ const MinimalProgress = ({ percentage }) => {
 
 // ==================== MAIN COMPONENT ====================
 
-const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRefresh }) => {
+const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRefresh, accessLevel: accessLevelProp, defaultScope = 'series', lockScope = false, }) => {
   const dispatch = useDispatch();
   const navigate = useNavigate();
   const theme = useTheme();
   const isDarkMode = theme.palette.mode === 'dark';
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
+  // accessLevel: accessLevelProp is use when no meeting is loaded in Redux (series page)
+  // defaultScope = 'series' 'meeting' | 'series', only used when recurringMeetingId is set
+  // lockScope = false hide the toggle (series page)
 
   // ==================== REDUX SELECTORS ====================
   const minutesList = useSelector(selectMeetingMinutes);
@@ -255,12 +260,13 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
 
   const { updatingProgress } = useSelector((state) => state.actions || {});
 
-  // ==================== ACCESS LEVEL CHECK ====================
-  const accessLevel = currentMeeting?.access_level || 'none';
+    // ==================== SCOPE + ACCESS ====================
+  const [scope, setScope] = useState(defaultScope);
+  const isSeries = Boolean(recurringMeetingId) && scope === 'series';
+
+  const accessLevel = accessLevelProp ?? currentMeeting?.access_level ?? 'none';
   const isFullAccess = accessLevel === 'full';
   const isLimitedAccess = accessLevel === 'limited';
-
-  const isSeries = Boolean(recurringMeetingId);
 
   // ==================== REFS ====================
   const isMountedRef = useRef(true);
@@ -396,7 +402,7 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
   const fetchActions = useCallback(async () => {
     if (!meetingId || !isMountedRef.current) return;
     try {
-      const url = recurringMeetingId
+      const url = isSeries
         ? `/action-tracker/meetings/series/${recurringMeetingId}/actions`
         : `/action-tracker/meetings/${meetingId}/actions`;
       const res = await api.get(url);
@@ -409,7 +415,7 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
       console.error('Error loading actions:', err);
       if (isMountedRef.current) setError(extractErrorMessage(err));
     }
-  }, [meetingId, recurringMeetingId]);
+  }, [meetingId, recurringMeetingId, isSeries]);
   
   const fetchMinutes = useCallback(() => {
     if (!isFullAccess) {
@@ -664,8 +670,7 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
       throw new Error('Permission denied');
     }
 
-    if (isFetchingRef.current) return;
-
+    
     try {
       
       const actionResponse = await api.post(
@@ -788,6 +793,18 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
             )}
           </Typography>
           <Stack direction="row" spacing={1}>
+            {recurringMeetingId && !lockScope && (
+              <ToggleButtonGroup
+                size="small"
+                exclusive
+                value={scope}
+                onChange={(_, v) => v && setScope(v)}
+                sx={{ mr: 1 }}
+              >
+                <ToggleButton value="meeting" sx={{ textTransform: 'none', px: 1.5 }}>This meeting</ToggleButton>
+                <ToggleButton value="series" sx={{ textTransform: 'none', px: 1.5 }}>All occurrences</ToggleButton>
+              </ToggleButtonGroup>
+            )}
             <Tooltip title="Add new action item">
               <span>
                 <Button
@@ -872,7 +889,7 @@ const MeetingActionsList = ({ meetingId, recurringMeetingId, meetingStatus, onRe
             <Box sx={{ textAlign: 'center', py: 4 }}>
               <AssignmentIcon sx={{ fontSize: 64, color: isDarkMode ? '#6B7280' : 'action.disabled', mb: 2 }} />
               <Typography variant="body1" sx={{ color: isDarkMode ? '#D1D5DB' : 'text.secondary' }} gutterBottom>
-                No action items found for this meeting.
+                No action items found for {isSeries ? 'this series' : 'this meeting'}.
               </Typography>
               <Typography variant="body2" sx={{ color: isDarkMode ? '#9CA3AF' : 'text.secondary', mb: 2 }}>
                 Use "Add Action" above to create your first one.

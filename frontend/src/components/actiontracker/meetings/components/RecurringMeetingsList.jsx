@@ -326,6 +326,7 @@ export const RecurringMeetingsList = ({
   onEdit,
   onGenerate,
   onRefresh,
+  onAddAction,
   totalCount = 0,
   onPageChange,
   currentPage = 1,
@@ -349,7 +350,7 @@ export const RecurringMeetingsList = ({
 
   // ✅ NEW: Handler for navigating to actions
   const handleViewMeetingActions = useCallback((seriesId) => {
-    navigate(`/recurring-meetings/${seriesId}`);
+    navigate(`/recurring-meetings/${seriesId}?tab=actions`);
   }, [navigate]);
 
   const meetingsArray = Array.isArray(meetings) ? meetings : [];
@@ -611,6 +612,12 @@ export const RecurringMeetingsList = ({
             >
               Generate
             </Button>
+            {onAddAction && (
+              <Button size="small" variant="outlined" sx={{ textTransform: 'none' }}
+                onClick={(e) => { e.stopPropagation(); onAddAction(meeting); }}>
+                Add action
+              </Button>
+            )}
             <Button 
               size="small" 
               variant="contained" 
@@ -886,6 +893,7 @@ export const RecurringMeetingsList = ({
               onView={onView}
               onEdit={onEdit}
               onGenerate={onGenerate}
+              onAddAction={onAddAction}
               onViewMeetingActions={handleViewMeetingActions} // ✅ Pass handler
               showStats
             />

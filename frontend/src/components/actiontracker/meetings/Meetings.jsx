@@ -30,6 +30,8 @@ import { MobileFilterDrawer } from './components/MobileFilterDrawer';
 import { NotificationDialog } from './components/NotificationDialog';
 import { RecurringMeetingsList } from './components/RecurringMeetingsList';
 import { TabPanel } from './components/TabPanel';
+import { pickActionTarget } from './utils/actionTarget';
+import { formatDate } from './utils/helpers';
 import { COLORS } from './styles/colors';
 import AddActionDialog from './components/AddActionDialog';
 
@@ -359,6 +361,29 @@ const Meetings = () => {
     }
   };
 
+  const handleAddSeriesAction = async (series) => {
+    try {
+      const res = await api.get(`/recurring-meetings/${series.id}/occurrences`, { params: { limit: 50 } });
+      const target = pickActionTarget(res.data?.data || []);
+      if (!target) {
+        setSnackbar({ open: true, message: 'Generate an occurrence first, then add actions to it.', severity: 'info' });
+        return;
+      }
+      setSnackbar({
+        open: true,
+        message: `This action will be added to the ${formatDate(target.scheduled_date)} occurrence`,
+        severity: 'info',
+      });
+      await handleAddAction({ id: target.id, title: series.title });
+    } catch (err) {
+      setSnackbar({
+        open: true,
+        message: err.response?.data?.detail || 'Could not find an occurrence for this series',
+        severity: 'error',
+      });
+    }
+  };
+
   const handleSaveAction = async (payload) => {
     setCreatingAction(true);
     setActionError(null);
@@ -370,6 +395,7 @@ const Meetings = () => {
       setSelectedMeetingForAction(null);
       meetingsAPI.clearCache();
       loadMeetings({ page, limit: rowsPerPage });
+      loadRecurringMeetings();
       return response.data;
     } catch (err) {
       const errorMessage = err.response?.data?.detail || err.message || 'Failed to create action';
@@ -583,7 +609,7 @@ const Meetings = () => {
             <Tab 
               label={
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                  <span>Regular</span>
+                  <span>One-off</span>
                   {regularMeetingsCount > 0 && (
                     <Chip 
                       label={regularMeetingsCount} 
@@ -629,7 +655,7 @@ const Meetings = () => {
           </Tabs>
         </Paper>
         
-        {/* ==================== REGULAR MEETINGS TAB ==================== */}
+        {/* ==================== ONE-OFF MEETINGS TAB ==================== */}
         <TabPanel value={tabValue} index={0}>
           <Paper elevation={0} sx={{ 
             p: isMobile ? 1 : 2.5, 
@@ -948,6 +974,7 @@ const Meetings = () => {
               onView={(id) => navigate(`/recurring-meetings/${id}`)}
               onEdit={(id) => navigate(`/recurring-meetings/${id}/edit`)}
               onGenerate={handleGenerateMeeting}
+              onAddAction={handleAddSeriesAction}
               isDarkMode={isDarkMode}
             />
           )}

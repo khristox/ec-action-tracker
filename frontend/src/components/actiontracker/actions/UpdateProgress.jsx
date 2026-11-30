@@ -292,21 +292,34 @@ const UpdateProgress = forwardRef(({
       return;
     }
 
+    if (remarksRequired && !trimmedRemarks) {
+      setTouched(true);
+      setError('Remarks are required when changing the action status. Please describe what you have done.');
+      return;
+    }
+
     setLoading(true);
     setError(null);
 
     try {
+      const progressRemark = `Progress updated to ${formData.overall_progress_percentage}%`;
+
       const payload = {
         progress_percentage: formData.overall_progress_percentage,
         individual_status_id: submitStatusId,
-        remarks: formData.remarks || `Progress updated to ${formData.overall_progress_percentage}%`,
+        remarks: trimmedRemarks
+          ? `${progressRemark} — ${trimmedRemarks}`
+          : progressRemark,
       };
 
       await api.patch(`/action-tracker/actions/${actionId}/progress`, payload);
       setSuccess(true);
 
-      if (onSuccess) setTimeout(() => onSuccess(), 500);
-      else setTimeout(() => navigate(`/actions/${actionId}`), 1500);
+      if (onSuccess) {
+        setTimeout(() => onSuccess(), 500);
+      } else {
+        setTimeout(() => navigate('/actions/my-tasks'), 1500);
+      }
     } catch (err) {
       console.error('Update error:', err.response?.data);
       setError(normalizeError(err.response?.data?.detail, 'Failed to update progress. Please try again.'));
@@ -335,6 +348,18 @@ const UpdateProgress = forwardRef(({
   const previousStatusObj = action
     ? menuStatuses.find((s) => s.id === action.overall_status_id)
     : null;
+  const statusChanged = Boolean(
+    action?.overall_status_id &&
+    formData.overall_status_id &&
+    action.overall_status_id !== formData.overall_status_id
+  );
+
+  const remarksRequired = statusChanged;
+
+  const trimmedRemarks =
+    typeof formData.remarks === 'string'
+      ? formData.remarks.trim()
+      : '';
   const previousStatusConfig = getStatusConfig(previousStatusObj?.id);
 
   const handleClose = () => {
@@ -790,7 +815,14 @@ const UpdateProgress = forwardRef(({
                       fontSize: '0.6rem',
                       textTransform: 'uppercase',
                     }}>
-                      Remarks
+                      Remarks {remarksRequired ? '*' : ''}
+                      required={remarksRequired}
+                      error={remarksRequired && touched && !trimmedRemarks}
+                      helperText={
+                        remarksRequired && touched && !trimmedRemarks
+                          ? 'Remarks are required when changing status.'
+                          : 'Describe what you have done or achieved.'
+                      }
                     </Typography>
                     <TextField
                       fullWidth

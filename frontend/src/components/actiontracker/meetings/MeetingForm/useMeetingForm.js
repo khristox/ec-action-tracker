@@ -86,9 +86,9 @@ const safeParseDate = (date) => {
  * Format Date for API (YYYY-MM-DDTHH:mm:ss ISO format)
  */
 /**
- * Format Date for regular meeting API fields.
+ * Format Date for one-off meeting API fields.
  *
- * Regular meetings are stored in PostgreSQL timestamptz columns,
+ * One-off meetings are stored in PostgreSQL timestamptz columns,
  * so preserve the existing UTC/ISO behavior.
  */
 const formatDateForAPI = (date) => {
@@ -521,7 +521,7 @@ export const useMeetingForm = () => {
             max_occurrences: meeting.recurrence.max_occurrences || meeting.recurrence.recurrence_max_occurrences || null,
           });
         } else {
-          console.log('📋 Regular meeting (no recurrence)');
+          console.log('📋 One-off meeting (no recurrence)');
           setRecurrence(null);
         }
 
@@ -977,7 +977,7 @@ export const useMeetingForm = () => {
           severity: 'success'
         });
       } else if (isEditMode) {
-        console.log('📤 Updating regular meeting:', id);
+        console.log('📤 Updating one-off meeting:', id);
         await dispatch(updateMeeting({ id, data: basePayload })).unwrap();
         setSnackbar({
           open: true,

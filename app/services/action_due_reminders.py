@@ -51,6 +51,8 @@ from sqlalchemy import (
     String,
     UniqueConstraint,
     select,
+    text,
+    func,
     update,
 )
 from sqlalchemy.exc import IntegrityError
@@ -67,6 +69,7 @@ from app.models.meetings.action_tracker import (
     MeetingMinutes,
 )
 from app.services.email_service import email_service
+from app.services.logo_service import LogoService
 from app.services.notification_service import NotificationService
 
 logger = logging.getLogger(__name__)
@@ -114,20 +117,6 @@ class ActionDueReminder(Base):
     last_error = Column(String(500), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     sent_at = Column(DateTime(timezone=True), nullable=True)
-
-
-async def ensure_table() -> None:
-    """Create action_due_reminders if it does not exist yet (safe to call every start)."""
-    try:
-        async with AsyncSessionLocal() as db:
-            await db.run_sync(
-                lambda session: ActionDueReminder.__table__.create(
-                    bind=session.connection(), checkfirst=True
-                )
-            )
-            await db.commit()
-    except Exception as exc:  # pragma: no cover - depends on the database
-        logger.error("❌ Could not create action_due_reminders table: %s", exc)
 
 
 # ==================== SETTINGS ====================
@@ -353,23 +342,26 @@ def _fallback_html(ctx: Dict[str, str]) -> str:
 def _build_email(job: ReminderJob, now: datetime) -> Tuple[str, str]:
     remaining = job.due_date - now
     time_until = _human_remaining(remaining)
-    due_text = job.due_date.astimezone(_local_tz()).strftime("%A, %d %B %Y at %I:%M %p %Z")
+    logo_info = None
 
     try:
         project_name = NotificationService.get_organization_name()
     except Exception:
         project_name = getattr(settings, "PROJECT_NAME", "Action Tracker")
 
-    logo_url = None
     try:
         logo_info = NotificationService.get_logo_for_email()
-        if logo_info and logo_info.get("type") == "url":
-            logo_url = logo_info.get("value")
     except Exception:
         pass
 
+    local_due = job.due_date.astimezone(_local_tz())
+    if local_due.hour == 0 and local_due.minute == 0:
+        due_text = local_due.strftime("%A, %d %B %Y")                    # date-only deadline
+    else:
+        due_text = local_due.strftime("%A, %d %B %Y at %I:%M %p")
+
     base = _frontend_url()
-    action_link = f"{base}/meetings/{job.meeting_id}" if job.meeting_id else base
+    action_link = NotificationService.action_url(job.action_id)            # /actions/<id>
 
     ctx = {
         "title": "Action Reminder",
@@ -378,7 +370,7 @@ def _build_email(job: ReminderJob, now: datetime) -> Tuple[str, str]:
         "primary_color": "#1e40af",
         "primary_color_dark": "#1e3a8a",
         "priority_color": PRIORITY_COLORS.get(job.priority_label, "#4b5563"),
-        "logo_url": logo_url,
+        **LogoService.template_vars(logo_info),
         "project_name": project_name,
         "year": datetime.now().year,
         "frontend_url": base,
@@ -405,23 +397,14 @@ def _build_email(job: ReminderJob, now: datetime) -> Tuple[str, str]:
         html_body = _fallback_html(ctx)
 
     subject = f"⏳ Action due {time_until}: {job.title}"
-    return subject, html_body
+    return subject, html_body, logo_info
 
 
-async def _send_email(to_email: str, subject: str, html_body: str) -> Tuple[bool, str]:
-    kwargs = {"to_email": to_email, "subject": subject, "html_content": html_body}
-
-    # Some versions of email_service.send_email also take the organisation logo.
-    try:
-        if "logo_info" in inspect.signature(email_service.send_email).parameters:
-            kwargs["logo_info"] = NotificationService.get_logo_for_email()
-    except Exception:
-        pass
-
-    result = await email_service.send_email(**kwargs)
-
-    # send_email returns {"success": bool, "message": str} (or a bare bool in
-    # older versions). Do NOT use `if not result`: a failure dict is truthy.
+async def _send_email(to_email: str, subject: str, html_body: str, logo_info: Optional[dict] = None) -> Tuple[bool, str]:
+    result = await email_service.send_email(
+        to_email=to_email, subject=subject, html_content=html_body, logo_info=logo_info,
+    )
+    # a failure dict is truthy, so never use `if not result`
     if isinstance(result, dict):
         return bool(result.get("success")), str(result.get("message", ""))
     return bool(result), ""
@@ -452,8 +435,10 @@ async def _process_job(job: ReminderJob, now: datetime, dry_run: bool) -> str:
         ).scalar_one_or_none()
 
         if existing is not None:
-            if existing.status == "sent" or existing.attempts >= MAX_ATTEMPTS:
-                return "skipped"
+            if existing.status == "pending" and existing.created_at and (
+                now - _aware(existing.created_at) < timedelta(minutes=10)
+            ):
+                return "skipped" 
             claim_id = existing.id  # a failed attempt: try again
         else:
             db.add(
@@ -475,8 +460,8 @@ async def _process_job(job: ReminderJob, now: datetime, dry_run: bool) -> str:
     # ---- 2. Send (no database session held during the slow network call) ----
     ok, message = False, ""
     try:
-        subject, html_body = _build_email(job, now)
-        ok, message = await _send_email(job.recipient_email, subject, html_body)
+        subject, html_body, logo_info = _build_email(job, now)
+        ok, message = await _send_email(job.recipient_email, subject, html_body, logo_info)
     except Exception as exc:
         message = str(exc)
         logger.error("❌ Reminder to %s failed: %s", job.recipient_email, exc, exc_info=True)
@@ -523,6 +508,15 @@ async def run_once(dry_run: bool = False) -> Dict[str, int]:
         logger.info("📊 Action due-date reminders: %s", counts)
     return counts
 
+async def _run_exclusive() -> None:
+        async with AsyncSessionLocal() as lock_db:
+            got = (await lock_db.execute(text("SELECT pg_try_advisory_lock(884202)"))).scalar()
+            if not got:
+                return                          # another worker is running this cycle
+            try:
+                await run_once()
+            finally:
+                await lock_db.execute(text("SELECT pg_advisory_unlock(884202)"))
 
 # ==================== SCHEDULER ====================
 
@@ -543,17 +537,17 @@ class ActionDueReminderScheduler:
             _interval_seconds() // 60,
             _days_before(),
         )
-        await ensure_table()
 
         while self.is_running:
             try:
-                await run_once()
+                await _run_exclusive()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error("Error in action due-date reminder scheduler: %s", exc, exc_info=True)
             await asyncio.sleep(_interval_seconds())
 
+    
     async def stop(self) -> None:
         self.is_running = False
         logger.info("🛑 Stopping action due-date reminder scheduler")
@@ -565,7 +559,6 @@ action_due_reminder_scheduler = ActionDueReminderScheduler()
 # ==================== COMMAND LINE ====================
 
 async def _cli(dry_run: bool) -> None:
-    await ensure_table()
     print(run_once.__doc__)
     print(await run_once(dry_run=dry_run))
 

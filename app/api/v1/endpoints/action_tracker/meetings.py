@@ -31,6 +31,7 @@ from app.api.v1.endpoints.action_tracker.audit_logger import log_audit  # ✅ AD
 from app.api.v1.endpoints.action_tracker.meeting_visibility import (
     build_meeting_access_filter, build_department_filter,
 )
+from app.services.implementer_linking import resolve_person_identity, looks_like_email
 from app.models.notification import Notification, NotificationChannel, NotificationStatus
 from app.services.notification_service import NotificationService
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
@@ -89,7 +90,11 @@ def _norm_email(value: Optional[str]) -> str:
     """Normalize an email for comparison (trim + lowercase)."""
     return (value or "").strip().lower()
 
-
+def _pget(p, key, default=None):
+    """Read a field from a pydantic object or a dict."""
+    if isinstance(p, dict):
+        return p.get(key, default)
+    return getattr(p, key, default)
 
 class PermissionChecker:
     """
@@ -579,6 +584,7 @@ async def get_series_actions(
             selectinload(MeetingAction.implementers),
             selectinload(MeetingAction.overall_status),
             selectinload(MeetingAction.minutes).selectinload(MeetingMinutes.meeting),
+            selectinload(MeetingAction.assigned_to),
         )
         .order_by(MeetingAction.due_date.asc().nulls_last(), MeetingAction.created_at.desc())
     )
@@ -611,14 +617,11 @@ async def add_member(meeting_id: UUID, data: MemberIn,
                      current_user: User = Depends(deps.get_current_user)):
     await _require_manage(db, meeting_id, current_user)
 
-    email = data.email
-    if data.user_id:
-        email = (await db.execute(
-            select(User.email).where(User.id == data.user_id)
-        )).scalar_one_or_none() or email
-    email = _norm_email(email)
-    if not email:
-        raise HTTPException(400, "An email address is required")
+    _, _, email, phone = await resolve_person_identity(
+        db, raw_id=data.user_id, name=data.name, email=data.email, phone=data.telephone,
+    )
+    if not email or not looks_like_email(email):
+        raise HTTPException(400, "A deliverable email address is required (it is missing or masked)")
 
     dup = (await db.execute(
         select(MeetingParticipant.id).where(
@@ -632,7 +635,7 @@ async def add_member(meeting_id: UUID, data: MemberIn,
 
     member = MeetingParticipant(
         id=uuid.uuid4(), meeting_id=meeting_id, name=data.name.strip(), email=email,
-        telephone=data.telephone, title=data.title, organization=data.organization,
+        telephone=phone, title=data.title, organization=data.organization,
         is_chairperson=data.is_chairperson, is_secretary=data.is_secretary,
         attendance_status=data.attendance_status.value,
         apology_comment=data.apology_comment,
@@ -1023,29 +1026,26 @@ async def create_meeting(
                             })
                             continue
                         
-                        # Resolve the email. For existing system users the REAL address
-                        # comes from the users table (the picker may only hold a masked
-                        # one), so they can see the meeting when they log in.
-                        raw_email = getattr(p, 'email', None)
-                        linked_user_id = getattr(p, 'user_id', None)
-                        if linked_user_id:
-                            linked_email = (await db.execute(
-                                select(User.email).where(User.id == linked_user_id)
-                            )).scalar_one_or_none()
-                            if linked_email:
-                                raw_email = linked_email
-                        
-                        if not raw_email or not raw_email.strip():
-                            logger.warning(f"   ⚠️ Participant {idx} ({p.name}): Missing email, skipping")
+                        # Resolve a REAL, deliverable email: reads the users table or participant
+                        # record when an id is sent, and ignores masked values like j***@x.com
+                        _, _, resolved_email, resolved_phone = await resolve_person_identity(
+                            db,
+                            raw_id=getattr(p, 'user_id', None) or getattr(p, 'id', None),
+                            name=p.name,
+                            email=getattr(p, 'email', None),
+                            phone=getattr(p, 'telephone', None),
+                        )
+
+                        if not resolved_email or not looks_like_email(resolved_email):
+                            logger.warning(f"   ⚠️ Participant {idx} ({p.name}): no deliverable email, skipping")
                             failed_participants.append({
                                 "index": idx,
                                 "name": p.name,
-                                "reason": "Missing email"
+                                "reason": "Email is missing or masked; select the person again",
                             })
                             continue
-                        
-                        # Normalize email (strip whitespace and lowercase)
-                        email_normalized = raw_email.strip().lower()
+
+                        email_normalized = resolved_email
                         
                         # Check for duplicate emails in this batch
                         existing = await db.execute(
@@ -1071,7 +1071,7 @@ async def create_meeting(
                             meeting_id=meeting.id,
                             name=p.name.strip(),
                             email=email_normalized,
-                            telephone=p.telephone.strip() if hasattr(p, 'telephone') and p.telephone else None,
+                            telephone=resolved_phone,
                             title=p.title.strip() if hasattr(p, 'title') and p.title else None,
                             organization=p.organization.strip() if hasattr(p, 'organization') and p.organization else None,
                             is_chairperson=bool(getattr(p, 'is_chairperson', False)),
@@ -1122,9 +1122,112 @@ async def create_meeting(
             return meeting, participant_count, failed_participants, participants_added
         
         meeting, participant_count, failed_participants, participants_added = await retry_db_operation(create_transaction)
-        
+
+        # ========== SEND MEETING INVITATION EMAILS ==========
+        logger.info("📧 Step 5: Sending meeting invitation emails...")
+
+        notification_results = []
+
+        try:
+            # Fetch the committed participant records.
+            # We query them explicitly rather than relying on the relationship,
+            # because this endpoint uses AsyncSession and we want to avoid
+            # accidental lazy-loading.
+            participant_result = await db.execute(
+                select(MeetingParticipant).where(
+                    MeetingParticipant.meeting_id == meeting.id,
+                    MeetingParticipant.is_active == True,
+                )
+            )
+
+            meeting_participants = participant_result.scalars().all()
+
+            logger.info(
+                f"📧 Found {len(meeting_participants)} active participants "
+                f"for meeting {meeting.id}"
+            )
+
+            for participant in meeting_participants:
+                if not participant.email or not participant.email.strip():
+                    logger.warning(
+                        f"⚠️ Skipping invitation for participant "
+                        f"{participant.name}: no email address"
+                    )
+                    notification_results.append({
+                        "participant_id": str(participant.id),
+                        "name": participant.name,
+                        "email": None,
+                        "status": "skipped",
+                        "reason": "No email address",
+                    })
+                    continue
+
+                try:
+                    logger.info(
+                        f"📧 Sending meeting invitation to "
+                        f"{participant.name} <{participant.email}>"
+                    )
+
+                    result = await NotificationService.send_meeting_invitation(
+                        db=db,
+                        meeting=meeting,
+                        participant=participant,
+                        channel=NotificationChannel.EMAIL,
+                    )
+
+                    notification_results.append({
+                        "participant_id": str(participant.id),
+                        "name": participant.name,
+                        "email": participant.email,
+                        "status": "sent" if result.get("success") else "failed",
+                        "result": result,
+                    })
+
+                    if result.get("success"):
+                        logger.info(
+                            f"   ✅ Meeting invitation sent to "
+                            f"{participant.email}"
+                        )
+                    else:
+                        logger.warning(
+                            f"   ⚠️ Failed to send meeting invitation to "
+                            f"{participant.email}: "
+                            f"{result.get('error', 'Unknown error')}"
+                        )
+
+                except Exception as notification_error:
+                    # Email failure must NOT cause meeting creation to fail.
+                    logger.error(
+                        f"   ❌ Error sending meeting invitation to "
+                        f"{participant.email}: {notification_error}",
+                        exc_info=True,
+                    )
+
+                    notification_results.append({
+                        "participant_id": str(participant.id),
+                        "name": participant.name,
+                        "email": participant.email,
+                        "status": "failed",
+                        "error": str(notification_error),
+                    })
+
+        except Exception as notification_batch_error:
+            # Protect the meeting creation endpoint from notification failures.
+            logger.error(
+                f"❌ Error processing meeting invitation emails: "
+                f"{notification_batch_error}",
+                exc_info=True,
+            )
+
+        logger.info(
+            f"📧 Meeting invitation processing completed: "
+            f"{sum(1 for r in notification_results if r['status'] == 'sent')} sent, "
+            f"{sum(1 for r in notification_results if r['status'] == 'failed')} failed, "
+            f"{sum(1 for r in notification_results if r['status'] == 'skipped')} skipped"
+        )
+
         # ========== LOG TO AUDIT LOGS ==========
-        logger.info("📋 Step 5: Creating audit log...")
+        logger.info("📋 Step 6: Creating audit log...")
         
         await log_audit(
             db=db,
@@ -1149,7 +1252,8 @@ async def create_meeting(
                 "is_recurring": meeting.is_recurring,
                 "participants_added": participants_added,
                 "participant_count": participant_count,
-                "failed_participants": failed_participants
+                "failed_participants": failed_participants,
+                "notification_results": notification_results
             },
             status="success",
             ip_address=request.client.host if hasattr(request, 'client') else None,
@@ -1158,7 +1262,15 @@ async def create_meeting(
             extra_data={
                 "meeting_title": meeting.title,
                 "participant_count": participant_count,
-                "failed_participants_count": len(failed_participants)
+                "failed_participants_count": len(failed_participants),
+                "notifications_sent": sum(
+                    1 for r in notification_results
+                    if r["status"] == "sent"
+                ),
+                "notifications_failed": sum(
+                    1 for r in notification_results
+                    if r["status"] == "failed"
+                ),
             }
         )
         
@@ -1449,20 +1561,33 @@ async def update_meeting(
             }
 
             incoming_emails = set()
+            existing_by_id = {str(o.id): o for o in existing_participants.values()}
 
             for idx, p in enumerate(meeting_in.custom_participants):
                 try:
-                    p_name = p.name if hasattr(p, 'name') else p.get('name')
-                    p_email = p.email if hasattr(p, 'email') else p.get('email')
+                    p_name = _pget(p, 'name')
+                    raw_id = _pget(p, 'user_id') or _pget(p, 'id')
 
-                    if not p_name or not p_email:
-                        logger.warning(f"⚠️ Participant #{idx + 1}: Missing name/email")
+                    _, _, resolved_email, resolved_phone = await resolve_person_identity(
+                        db,
+                        raw_id=raw_id,
+                        name=p_name,
+                        email=_pget(p, 'email'),
+                        phone=_pget(p, 'telephone'),
+                    )
+
+                    if not p_name or not resolved_email or not looks_like_email(resolved_email):
+                        # Don't let an unresolvable entry cause the real participant to be removed
+                        kept = existing_by_id.get(str(raw_id)) if raw_id else None
+                        if kept:
+                            incoming_emails.add(kept.email.lower())
+                        logger.warning(f"⚠️ Participant #{idx + 1}: no deliverable email, skipped")
                         continue
 
-                    email_normalized = p_email.strip().lower()
+                    email_normalized = resolved_email
                     incoming_emails.add(email_normalized)
 
-                    telephone = (p.telephone if hasattr(p, 'telephone') else p.get('telephone')) or None
+                    telephone = resolved_phone
                     title = (p.title if hasattr(p, 'title') else p.get('title')) or None
                     org = (p.organization if hasattr(p, 'organization') else p.get('organization')) or None
                     is_chair = bool(p.is_chairperson if hasattr(p, 'is_chairperson') else p.get('is_chairperson', False))
@@ -1482,7 +1607,8 @@ async def update_meeting(
                         }
                         
                         p_obj.name = p_name.strip()
-                        p_obj.telephone = telephone.strip() if telephone else None
+                        if resolved_phone or not _pget(p, 'telephone'):
+                            p_obj.telephone = resolved_phone
                         p_obj.title = title.strip() if title else None
                         p_obj.organization = org.strip() if org else None
                         p_obj.is_chairperson = is_chair

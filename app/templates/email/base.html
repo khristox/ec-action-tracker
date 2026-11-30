@@ -149,9 +149,13 @@
 <body>
     <div class="container">
         <div class="email-wrapper">
-            <div class="header">
-                {% if logo_url %}
-                <img src="{{ logo_url }}" alt="{{ project_name }}" style="max-height: 48px; margin-bottom: 16px;">
+            <div class="header" style="background-color: {{ primary_color }};">
+                {% if logo_cid or logo_url %}
+                <div style="display:inline-block;background:#ffffff;padding:8px 14px;border-radius:8px;margin-bottom:16px;">
+                    <img src="{% if logo_cid %}cid:{{ logo_cid }}{% else %}{{ logo_url }}{% endif %}"
+                         alt="{{ project_name }}" height="48"
+                         style="display:block;border:0;height:48px;width:auto;max-height:48px;">
+                </div>
                 {% endif %}
                 <h1>{{ header_title }}</h1>
                 <p>{{ header_subtitle }}</p>

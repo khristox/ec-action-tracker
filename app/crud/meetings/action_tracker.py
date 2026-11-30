@@ -43,6 +43,7 @@ from app.services.implementer_linking import (
     normalize_phone,
     resolve_implementer_user_id,
     resolve_person_identity,
+    build_implementers,
 )
 
 # ============================================================================
@@ -1383,34 +1384,33 @@ class CRUDMeetingAction(CRUDBase[MeetingAction, MeetingActionCreate, MeetingActi
             await db.flush()  # Get action.id
             
             # ==================== CREATE IMPLEMENTERS ====================
-            persons_implementing = action_data.get('persons_implementing', [])
-            
-            if persons_implementing:
-                logger.info(f"Creating {len(persons_implementing)} implementers for action {action.id}")
-                
-                for idx, person_data in enumerate(persons_implementing):
-                    person_dict = self._normalize_person_data(person_data)
-                    
-                    user_id, name, email, phone = await resolve_person_identity(
-                        db,
-                        raw_id=self._get_person_user_id(person_dict),
-                        name=self._get_person_name(person_dict),
-                        email=self._get_person_email(person_dict),
-                        phone=self._get_person_phone(person_dict),
-                    )
+            persons_implementing = action_data.get('persons_implementing') or []
 
-                    implementer = ActionImplementer(
-                        id=uuid4(),
-                        action_id=action.id,
-                        user_id=user_id,
-                        name=name,
-                        email=email,
-                        phone=phone,
-                        sort_order=idx,
-                        #linked_at=datetime.now(timezone.utc) if user_id else None,
-                    )
-                    db.add(implementer)
-                    logger.info(f"Added implementer: {implementer.name} (sort_order: {idx})")
+            if not persons_implementing:
+                raise ValueError(
+                    "At least one implementer is required to create an action."
+                )
+
+            logger.info(
+                f"Creating {len(persons_implementing)} implementer(s) for action {action.id}"
+            )
+
+            # Use the centralized implementer builder so every creation path
+            # applies the same identity resolution, email validation, phone
+            # validation, name validation, de-duplication, and user linking rules.
+            implementers = await build_implementers(
+                db=db,
+                action_id=action.id,
+                people=persons_implementing,
+            )
+
+            for implementer in implementers:
+                db.add(implementer)
+                logger.info(
+                    "Added implementer: %s (sort_order: %s)",
+                    implementer.name,
+                    implementer.sort_order,
+                )
             
             await db.commit()
             await db.refresh(action)
@@ -1759,26 +1759,32 @@ class CRUDMeetingAction(CRUDBase[MeetingAction, MeetingActionCreate, MeetingActi
             
             # ==================== HANDLE IMPLEMENTERS ====================
             if 'persons_implementing' in update_data:
-                # Delete all existing implementers
-                await db.execute(
-                    delete(ActionImplementer).where(ActionImplementer.action_id == action_id)
-                )
-                
-                # Create new implementers
-                for idx, person_data in enumerate(update_data.get('persons_implementing') or []):  # "or []" in case the client sends null
-                    person_dict = self._normalize_person_data(person_data)
+                persons_implementing = update_data.get('persons_implementing') or []
 
-                    resolved_user_id, name, email, phone = await resolve_person_identity(   # renamed, no shadowing
-                        db,
-                        raw_id=self._get_person_user_id(person_dict),
-                        name=self._get_person_name(person_dict),
-                        email=self._get_person_email(person_dict),
-                        phone=self._get_person_phone(person_dict),
+                # Build and validate the replacement implementers BEFORE deleting
+                # the existing rows. This guarantees that a failed validation does
+                # not accidentally remove the current implementers.
+                new_implementers = await build_implementers(
+                    db=db,
+                    action_id=action.id,
+                    people=persons_implementing,
+                )
+
+                # Validation succeeded. Now replace the existing implementers.
+                await db.execute(
+                    delete(ActionImplementer).where(
+                        ActionImplementer.action_id == action_id
                     )
-                    db.add(ActionImplementer(
-                        id=uuid4(), action_id=action.id, user_id=resolved_user_id,
-                        name=name, email=email, phone=phone, sort_order=idx,
-                    ))
+                )
+
+                for implementer in new_implementers:
+                    db.add(implementer)
+
+                logger.info(
+                    "Prepared %s implementer(s) for action %s",
+                    len(new_implementers),
+                    action.id,
+                )
             
             # ==================== UPDATE LEGACY FIELDS ====================
             if 'assigned_to_id' in update_data:
@@ -1970,22 +1976,37 @@ class CRUDMeetingAction(CRUDBase[MeetingAction, MeetingActionCreate, MeetingActi
             action.updated_by_id = assigned_by_id
             
             # ==================== UPDATE IMPLEMENTERS ====================
-            # Delete existing implementers
-            await db.execute(
-                delete(ActionImplementer).where(ActionImplementer.action_id == action_id)
+
+            assigned_name = user.full_name or user.username
+            assigned_phone = (
+                getattr(user, "phone", None)
+                or getattr(user, "telephone", None)
             )
-            
-            # Create a single implementer for the assigned user
-            implementer = ActionImplementer(
-                id=uuid4(),
+
+            # Build through the same centralized validation used by action
+            # creation and multi-implementer updates.
+            new_implementers = await build_implementers(
+                db=db,
                 action_id=action_id,
-                user_id=assigned_to_id,
-                name=user.full_name or user.username,
-                email=user.email,
-                phone=getattr(user, 'phone', None) or getattr(user, 'telephone', None),
-                sort_order=0
+                people=[
+                    {
+                        "user_id": str(user.id),
+                        "name": assigned_name,
+                        "email": user.email,
+                        "phone": assigned_phone,
+                    }
+                ],
             )
-            db.add(implementer)
+
+            # Validation succeeded, so replace the existing implementers.
+            await db.execute(
+                delete(ActionImplementer).where(
+                    ActionImplementer.action_id == action_id
+                )
+            )
+
+            for implementer in new_implementers:
+                db.add(implementer)
             
             await db.commit()
             await db.refresh(action)

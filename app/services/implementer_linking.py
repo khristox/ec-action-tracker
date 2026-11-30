@@ -42,12 +42,19 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 # ==================== NORMALISATION ====================
 
+_MASK_CHARS = ("*", "•", "·", "…")
+
+def is_masked(value: Optional[str]) -> bool:
+    """True for display-masked values like 'j***@example.com' or '+256***123'."""
+    return bool(value) and any(ch in value for ch in _MASK_CHARS)
+
+
 def looks_like_email(value: Optional[str]) -> bool:
-    return bool(value) and bool(_EMAIL_RE.match(value))
+    return bool(value) and not is_masked(value) and bool(_EMAIL_RE.match(value))
 
 def normalize_email(email: Optional[str]) -> Optional[str]:
     """Lowercase + strip. Returns None for blanks so we never store ''."""
-    if not email:
+    if not email or is_masked(email):
         return None
     cleaned = email.strip().lower()
     return cleaned or None
@@ -62,7 +69,7 @@ def normalize_phone(phone: Optional[str]) -> Optional[str]:
     same person), install `phonenumbers` and convert to E.164 here.
     Until then, treat phone linking as best-effort and rely on email.
     """
-    if not phone:
+    if not phone or is_masked(phone):
         return None
     cleaned = "".join(c for c in phone if c.isdigit() or c == "+")
     return cleaned or None
@@ -74,6 +81,7 @@ async def resolve_user_by_email(
     db: AsyncSession, email: Optional[str]
 ) -> Optional[User]:
     """Find a system user whose email matches, case-insensitively."""
+    User.is_active == True
     email = normalize_email(email)
     if not email:
         return None
@@ -173,15 +181,15 @@ async def resolve_person_identity(
             user.id,
             name or getattr(user, "full_name", None) or user.username,
             normalize_email(user.email) or email,
-            phone or normalize_phone(getattr(user, "phone", None)),
+            normalize_phone(getattr(user, "phone", None)) or phone,
         )
         
     if participant:
         return (
             None,
             name or participant.name,
-            email or normalize_email(participant.email),
-            phone or normalize_phone(participant.telephone),
+            normalize_email(participant.email) or email,
+            normalize_phone(participant.telephone) or phone,
         )
 
     return None, name or "Unassigned", email, phone
@@ -193,39 +201,70 @@ async def build_implementer(
     person: Dict[str, Any],
     sort_order: int,
 ) -> ActionImplementer:
-    """Build an implementer without mistaking participant IDs for user IDs."""
+
     email = normalize_email(person.get("email"))
     phone = normalize_phone(
         person.get("phone") or person.get("telephone")
     )
     name = (person.get("name") or "").strip()
 
-    # `user_id` is the explicit field. The legacy `id` is accepted too, but
-    # either one is only used if it really is a users.id (resolve_person_identity
-    # checks the users table), so a participant's id can never end up in
-    # action_implementers.user_id.
-
-    # Filter bad emails
     if email and not looks_like_email(email):
         email = None
 
     raw_user_id = person.get("user_id") or person.get("id")
 
-    user_id, resolved_name, resolved_email, resolved_phone = (
-        await resolve_person_identity(
-            db,
-            raw_id=raw_user_id,
-            name=name,
-            email=email,
-            phone=phone,
-        )
+    (
+        user_id,
+        resolved_name,
+        resolved_email,
+        resolved_phone,
+    ) = await resolve_person_identity(
+        db,
+        raw_id=raw_user_id,
+        name=name,
+        email=email,
+        phone=phone,
     )
 
-    # Raise a Python error instead of letting the DB throw a 500
-    if user_id is None and resolved_email is None and resolved_phone is None:
+    # ============================================================
+    # STRICT IMPLEMENTER VALIDATION
+    # ============================================================
+
+    resolved_name = (resolved_name or "").strip()
+
+    if not resolved_name:
         raise ValueError(
-            f"Implementer '{resolved_name}' needs a valid email or phone number to be saved."
+            "Every implementer must have a name."
         )
+
+    resolved_email = normalize_email(resolved_email)
+
+    if not resolved_email or not looks_like_email(resolved_email):
+        raise ValueError(
+            f"Implementer '{resolved_name}' must have a valid email address."
+        )
+
+    resolved_phone = normalize_phone(resolved_phone)
+
+    if not resolved_phone:
+        raise ValueError(
+            f"Implementer '{resolved_name}' must have a valid phone number."
+        )
+
+    phone_digits = "".join(
+        character
+        for character in resolved_phone
+        if character.isdigit()
+    )
+
+    if len(phone_digits) < 7:
+        raise ValueError(
+            f"Implementer '{resolved_name}' must have a valid phone number."
+        )
+
+    # ============================================================
+    # BUILD DATABASE ROW
+    # ============================================================
 
     return ActionImplementer(
         action_id=action_id,
@@ -245,10 +284,21 @@ async def build_implementers(
     """
     Build the full implementer list for an action.
 
-    De-duplicated by email AND by linked account, so the same person picked
-    twice (once as a system user, once as a meeting participant) is stored once
-    and gets one reminder email, not two.
+    An action must have at least one implementer.
+
+    Every implementer must have:
+      - name
+      - valid email
+      - valid phone number
+
+    De-duplicated by email AND by linked account.
     """
+
+    if not people:
+        raise ValueError(
+            "At least one implementer is required to create or update an action."
+        )
+
     seen_emails: set[str] = set()
     seen_user_ids: set[UUID] = set()
     rows: List[ActionImplementer] = []
@@ -281,6 +331,11 @@ async def build_implementers(
             seen_emails.add(client_email)
 
         rows.append(row)
+
+    if not rows:
+        raise ValueError(
+            "At least one valid implementer is required to create or update an action."
+        )
 
     return rows
 

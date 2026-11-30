@@ -30,6 +30,8 @@ import {
   Assignment as AssignmentIcon,
 } from '@mui/icons-material';
 import api from '../../../services/api';
+import MeetingActionsList from './MeetingActionsList';
+import { pickActionTarget } from './utils/actionTarget';
 import { COLORS } from './styles/colors';
 import { formatDate, formatTime, getRecurrenceDescription } from './utils/helpers';
 
@@ -223,6 +225,28 @@ const RecurringMeetingDetail = () => {
   }, [id]);
 
   useEffect(() => { if (id) fetchSeriesActions(); }, [id, fetchSeriesActions]);
+
+  const [actionTarget, setActionTarget] = useState(null);
+  const [actionAccess, setActionAccess] = useState(null);
+
+  const fetchActionTarget = useCallback(async () => {
+    try {
+      const res = await api.get(`/recurring-meetings/${id}/occurrences`, { params: { limit: 50 } });
+      const target = pickActionTarget(res.data?.data || []);
+      setActionTarget(target);
+      if (target) {
+        const m = await api.get(`/action-tracker/meetings/${target.id}`);
+        setActionAccess(m.data?.access_level || 'none');
+      } else {
+        setActionAccess(null);
+      }
+    } catch {
+      setActionTarget(null);
+      setActionAccess(null);
+    }
+  }, [id]);
+
+  useEffect(() => { if (id) fetchActionTarget(); }, [id, fetchActionTarget]);
 
   const fetchRecurringMeetingDetails = useCallback(async () => {
     try {
@@ -1196,36 +1220,30 @@ const RecurringMeetingDetail = () => {
         {/* TAB 3: Series Actions */}
         {activeTab === 'actions' && (
           <Box sx={{ p: isMobile ? 1.5 : 4 }}>
-            {actionsLoading ? (
-              <Box sx={{ display: 'flex', justifyContent: 'center', py: 6 }}><CircularProgress size={40} /></Box>
-            ) : seriesActions.items.length === 0 ? (
-              <Typography color="text.secondary">No actions yet across this series.</Typography>
+            {!actionTarget ? (
+              <Typography color="text.secondary">
+                Generate an occurrence first, then you can add actions.
+              </Typography>
+            ) : !actionAccess ? (
+              <Box sx={{ display: 'flex', justifyContent: 'center', py: 4 }}><CircularProgress size={32} /></Box>
+            ) : actionAccess === 'none' ? (
+              <Alert severity="warning">You don't have access to this series' actions.</Alert>
             ) : (
-              <Stack spacing={1.5}>
-                {seriesActions.items.map((a) => (
-                  <Paper
-                    key={a.id}
-                    variant="outlined"
-                    sx={{ p: 2, borderRadius: 2, cursor: a.meeting_id ? 'pointer' : 'default' }}
-                    onClick={() => a.meeting_id && navigate(`/meetings/${a.meeting_id}?tab=actions`)}
-                  >
-                    <Stack direction="row" spacing={1} sx={{ mb: 0.5, flexWrap: 'wrap', gap: 0.5 }}>
-                      <Chip size="small" label={`${a.meeting_title || 'Meeting'}${a.occurrence_number ? ` #${a.occurrence_number}` : ''}`} />
-                      {a.meeting_date && <Chip size="small" variant="outlined" label={formatDate(a.meeting_date)} />}
-                      {a.is_completed && <Chip size="small" color="success" label="Completed" />}
-                    </Stack>
-                    <Typography fontWeight={700}>{a.title || a.description}</Typography>
-                    <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>
-                      Due: {a.due_date ? formatDate(a.due_date) : 'No due date'}
-                    </Typography>
-                    <LinearProgress
-                      variant="determinate"
-                      value={a.overall_progress_percentage || 0}
-                      sx={{ mt: 1, height: 6, borderRadius: 3 }}
-                    />
-                  </Paper>
-                ))}
-              </Stack>
+              <>
+                <Alert severity="info" sx={{ mb: 2 }}>
+                  Showing actions from all occurrences. New actions are added to the{' '}
+                  <strong>{formatDate(actionTarget.scheduled_date)}</strong> occurrence.
+                </Alert>
+                <MeetingActionsList
+                  meetingId={actionTarget.id}
+                  recurringMeetingId={id}
+                  defaultScope="series"
+                  lockScope
+                  accessLevel={actionAccess}
+                  meetingStatus={String(actionTarget.status || '').toLowerCase()}
+                  onRefresh={fetchSeriesActions}
+                />
+              </>
             )}
           </Box>
         )}

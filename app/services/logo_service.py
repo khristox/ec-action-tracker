@@ -1,32 +1,55 @@
-from asyncio.log import logger
-import base64
-from pathlib import Path
-from typing import Optional
+# app/services/logo_service.py
+import logging
 import mimetypes
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from app.core.config import settings
+
+logger = logging.getLogger(__name__)
+
+LOGO_CID = "org_logo"                      # used as <img src="cid:org_logo">
+_APP_DIR = Path(__file__).resolve().parent.parent
+_CANDIDATES = [
+    _APP_DIR / "static" / name
+    for name in ("logo.png", "logo.jpg", "logo.jpeg", "images.jpeg", "images.jpg")
+]
+
+
+@lru_cache(maxsize=1)
+def _load_logo_file() -> Optional[Dict[str, Any]]:
+    configured = getattr(settings, "LOGO_PATH", None)
+    paths = ([Path(configured)] if configured else []) + _CANDIDATES
+    for p in paths:
+        if p.is_file():
+            return {
+                "data": p.read_bytes(),
+                "mime_type": mimetypes.guess_type(p.name)[0] or "image/png",
+            }
+    return None
+
 
 class LogoService:
     @staticmethod
-    def get_logo_as_base64(file_path: str) -> Optional[str]:
-        """Convert image to base64 data URL for embedding in emails."""
-        try:
-            path = Path(file_path)
-            if not path.exists():
-                return None
-            
-            with open(path, 'rb') as f:
-                image_data = f.read()
-            
-            mime_type = mimetypes.guess_type(file_path)[0] or 'image/png'
-            base64_data = base64.b64encode(image_data).decode('utf-8')
-            
-            return f"data:{mime_type};base64,{base64_data}"
-        except Exception as e:
-            logger.error(f"Error converting logo to base64: {e}")
-            return None
-    
+    def get_logo_info() -> Optional[Dict[str, Any]]:
+        """Public https URL if configured, else an inline CID attachment, else None."""
+        url = getattr(settings, "LOGO_URL", None)
+        if url and str(url).startswith(("http://", "https://")):
+            return {"type": "url", "value": url}
+
+        f = _load_logo_file()
+        if f:
+            return {"type": "cid", "cid": LOGO_CID, "mime_type": f["mime_type"], "data": f["data"]}
+
+        logger.warning("No email logo: set LOGO_URL or put the file at app/static/logo.png")
+        return None
+
     @staticmethod
-    def get_logo_url(logo_path: str, use_base64: bool = False) -> Optional[str]:
-        """Get logo URL or base64 encoded image."""
-        if use_base64:
-            return LogoService.get_logo_as_base64(logo_path)
-        return logo_path
+    def template_vars(logo_info: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Only ONE of these is ever set, and never a data: URI."""
+        if not logo_info:
+            return {"logo_url": None, "logo_cid": None}
+        if logo_info["type"] == "url":
+            return {"logo_url": logo_info["value"], "logo_cid": None}
+        return {"logo_url": None, "logo_cid": logo_info["cid"]}

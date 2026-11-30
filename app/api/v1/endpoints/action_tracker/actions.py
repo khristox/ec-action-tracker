@@ -86,10 +86,25 @@ def handle_implementer_errors(e: Exception):
     """Convert DB constraint errors into friendly ValueErrors."""
     if isinstance(e, IntegrityError) and "ck_ai_has_subject" in str(e):
         raise ValueError(
-            "One or more implementers need a valid email or phone number. "
-            "Please fix the contact info or remove them to save the action."
+            "Every implementer must have a name, valid email address, "
+            "and valid phone number."
         )
     raise e
+
+def normalize_action_status_name(value: Optional[str]) -> str:
+    """
+    Normalize an action status name for reliable comparisons.
+
+    Examples:
+        'Pending'       -> 'pending'
+        'In Progress'  -> 'inprogress'
+        'in_progress'  -> 'inprogress'
+        'Completed'    -> 'completed'
+    """
+    if not value:
+        return ""
+
+    return str(value).strip().lower().replace("_", "").replace("-", "").replace(" ", "")
 
 async def get_action_or_404(db: AsyncSession, action_id: UUID) -> MeetingAction:
     """Helper to get action or raise 404"""
@@ -813,95 +828,258 @@ async def update_action_progress(
     current_user: User = Depends(deps.get_current_user),
 ):
     """
-    Update action progress percentage with validation.
-    Only the assigned user or admin can update progress.
+    Update action progress and status.
+
+    Business rule:
+    - Progress percentage is always recorded in the history remark.
+    - Remarks are mandatory whenever the action status changes.
+    - The user's remarks are appended to the automatic progress message.
+    - The backend enforces the rule independently of the frontend.
     """
     try:
-        # Check if action exists
+        # ------------------------------------------------------------
+        # 1. Get action
+        # ------------------------------------------------------------
         action_obj = await get_action_or_404(db, action_id)
 
-        # Validate progress percentage
-        if progress_update.progress_percentage < 0 or progress_update.progress_percentage > 100:
+        # ------------------------------------------------------------
+        # 2. Validate progress percentage
+        # ------------------------------------------------------------
+        if (
+            progress_update.progress_percentage < 0
+            or progress_update.progress_percentage > 100
+        ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Progress percentage must be between 0 and 100",
             )
 
-        # Check permission: superuser/admin, meeting creator, or someone implementing this action
-        is_admin = any(role.code in ["admin", "super_admin"] for role in current_user.roles)
-        if not is_admin and not await meeting_action.can_update_progress(db, action_obj, current_user):
+        # ------------------------------------------------------------
+        # 3. Check permission
+        # ------------------------------------------------------------
+        is_admin = any(
+            role.code in ["admin", "super_admin"]
+            for role in current_user.roles
+        )
+
+        if not is_admin and not await meeting_action.can_update_progress(
+            db,
+            action_obj,
+            current_user,
+        ):
             raise HTTPException(
-                status_code=403,
-                detail="Only the meeting creator or a person implementing this action can update its progress",
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "Only the meeting creator or a person implementing "
+                    "this action can update its progress"
+                ),
             )
 
-        # Resolve the incoming status id (may be an ACTION_STATUS_* attribute id
-        # or an action_statuses id) to a real action_statuses row.
+        # ------------------------------------------------------------
+        # 4. Resolve the incoming status
+        # ------------------------------------------------------------
         status_row = None
+
         if progress_update.individual_status_id:
             status_row = await meeting_action._resolve_status(
-                db, progress_update.individual_status_id
+                db,
+                progress_update.individual_status_id,
             )
+
             if not status_row:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Unknown status id: {progress_update.individual_status_id}",
+                    detail=(
+                        f"Unknown status id: "
+                        f"{progress_update.individual_status_id}"
+                    ),
                 )
 
+        # ------------------------------------------------------------
+        # 5. Determine current status
+        # ------------------------------------------------------------
+        previous_status_name = (
+            action_obj.overall_status_name
+            or ""
+        )
+
+        previous_status_key = normalize_action_status_name(
+            previous_status_name
+        )
+
+        # If there is no stored status name, try to resolve the
+        # current status ID so the comparison remains reliable.
+        if not previous_status_key and action_obj.overall_status_id:
+            try:
+                previous_status_row = await meeting_action._resolve_status(
+                    db,
+                    action_obj.overall_status_id,
+                )
+
+                if previous_status_row:
+                    previous_status_name = previous_status_row.name or ""
+                    previous_status_key = normalize_action_status_name(
+                        previous_status_name
+                    )
+            except Exception:
+                # Do not make an otherwise valid progress update fail
+                # simply because the previous status cannot be resolved.
+                previous_status_key = ""
+
+        # ------------------------------------------------------------
+        # 6. Determine new status
+        # ------------------------------------------------------------
+        new_status_name = (
+            status_row.name
+            if status_row
+            else previous_status_name
+        )
+
+        new_status_key = normalize_action_status_name(
+            new_status_name
+        )
+
+        # ------------------------------------------------------------
+        # 7. Determine whether status actually changed
+        # ------------------------------------------------------------
+        status_changed = False
+
+        if status_row:
+            if action_obj.overall_status_id:
+                status_changed = (
+                    str(action_obj.overall_status_id)
+                    != str(status_row.id)
+                )
+            else:
+                status_changed = (
+                    previous_status_key != new_status_key
+                )
+
+        # ------------------------------------------------------------
+        # 8. Validate mandatory remarks for status changes
+        # ------------------------------------------------------------
+        user_remarks = (
+            progress_update.remarks.strip()
+            if isinstance(progress_update.remarks, str)
+            else ""
+        )
+
+        if status_changed and not user_remarks:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Remarks are required when changing the action status. "
+                    "Please describe what you have done or achieved."
+                ),
+            )
+
+        # ------------------------------------------------------------
+        # 9. Build the history remark
+        #
+        # Always preserve the progress percentage.
+        # If the user supplied remarks, append them.
+        # ------------------------------------------------------------
+        progress_remark = (
+            f"Progress updated to "
+            f"{progress_update.progress_percentage}%"
+        )
+
+        if user_remarks:
+            history_remark = (
+                f"{progress_remark} — {user_remarks}"
+            )
+        else:
+            history_remark = progress_remark
+
+        # ------------------------------------------------------------
+        # 10. Update action
+        # ------------------------------------------------------------
         now = datetime.now(timezone.utc)
 
-        # Write the RESOLVED id, never the raw incoming id
-        action_obj.overall_progress_percentage = progress_update.progress_percentage
+        action_obj.overall_progress_percentage = (
+            progress_update.progress_percentage
+        )
+
         if status_row:
             action_obj.overall_status_id = status_row.id
             action_obj.overall_status_name = status_row.name
 
-        if progress_update.remarks:
-            action_obj.remarks = progress_update.remarks
+        # Keep the latest progress/history remark on the action itself.
+        action_obj.remarks = history_remark
 
-        # Mark completed or clear completion
+        # ------------------------------------------------------------
+        # 11. Mark completed / clear completion
+        # ------------------------------------------------------------
         if progress_update.progress_percentage >= 100:
             if not action_obj.completed_at:
                 action_obj.completed_at = now
+
         elif action_obj.completed_at:
             action_obj.completed_at = None
 
         action_obj.updated_by_id = current_user.id
         action_obj.updated_at = now
 
-        # Record this change in the status history table
+        # ------------------------------------------------------------
+        # 12. Create status history entry
+        # ------------------------------------------------------------
         history_entry = ActionStatusHistory(
             action_id=action_obj.id,
-            individual_status_id=status_row.id if status_row else None,
-            progress_percentage=progress_update.progress_percentage,
-            remarks=progress_update.remarks,
+            individual_status_id=(
+                status_row.id
+                if status_row
+                else None
+            ),
+            progress_percentage=(
+                progress_update.progress_percentage
+            ),
+            remarks=history_remark,
             created_by_id=current_user.id,
             updated_by_id=current_user.id,
         )
+
         db.add(history_entry)
 
+        # ------------------------------------------------------------
+        # 13. Commit
+        # ------------------------------------------------------------
         await db.commit()
         await db.refresh(action_obj)
 
         logger.info(
-            f"Action {action_id} progress updated to "
-            f"{progress_update.progress_percentage}% by user {current_user.id}"
+            "Action %s progress updated to %s%% by user %s "
+            "(status_changed=%s, previous_status=%s, new_status=%s)",
+            action_id,
+            progress_update.progress_percentage,
+            current_user.id,
+            status_changed,
+            previous_status_name or "unknown",
+            new_status_name or "unchanged",
         )
+
         return action_obj
 
     except HTTPException:
         raise
+
     except ValueError as e:
         await db.rollback()
+
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(e),
         )
+
     except Exception as e:
         logger.error(
-            f"Error updating action progress {action_id}: {str(e)}", exc_info=True
+            "Error updating action progress %s: %s",
+            action_id,
+            str(e),
+            exc_info=True,
         )
+
         await db.rollback()
+
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Failed to update progress: {str(e)}",

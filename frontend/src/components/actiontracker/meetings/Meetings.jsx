@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { useDispatch, useSelector } from 'react-redux';
+import { useLater } from '../../../hooks/useLater';
 import {
   Box, Typography, Button, Paper, Stack, Fab, Tabs, Tab,
   Pagination, Skeleton, Snackbar, Alert, useMediaQuery, useTheme,
@@ -29,6 +30,8 @@ import { MobileFilterDrawer } from './components/MobileFilterDrawer';
 import { NotificationDialog } from './components/NotificationDialog';
 import { RecurringMeetingsList } from './components/RecurringMeetingsList';
 import { TabPanel } from './components/TabPanel';
+import { pickActionTarget } from './utils/actionTarget';
+import { formatDate } from './utils/helpers';
 import { COLORS } from './styles/colors';
 import AddActionDialog from './components/AddActionDialog';
 
@@ -46,6 +49,8 @@ const STORAGE_KEYS = {
 const SESSION_KEYS = {
   SCROLL_POSITION: 'meetings_scroll_position_session'
 };
+
+
 
 // ==================== DARK MODE COLORS ====================
 const DARK_MODE = {
@@ -72,6 +77,7 @@ const Meetings = () => {
   const navigate = useNavigate();
   const location = useLocation();
   const dispatch = useDispatch();
+  const later = useLater();
   const isMobile = useMediaQuery(theme.breakpoints.down('sm'));
   const isTablet = useMediaQuery(theme.breakpoints.between('sm', 'md'));
   const isDarkMode = theme.palette.mode === 'dark';
@@ -79,6 +85,8 @@ const Meetings = () => {
   
   // ==================== REDUX SELECTORS ====================
   const statusOptions = useSelector(selectMeetingStatusOptions);
+
+  
   
   // ==================== LOCAL STATE ====================
   const [meetings, setMeetings] = useState([]);
@@ -184,12 +192,22 @@ const Meetings = () => {
   }, []);
   
   const restoreScrollPosition = useCallback(() => {
-    let savedScroll = sessionStorage.getItem(SESSION_KEYS.SCROLL_POSITION) ||
-                      localStorage.getItem(STORAGE_KEYS.SCROLL_POSITION);
+    const savedScroll =
+      sessionStorage.getItem(SESSION_KEYS.SCROLL_POSITION) ||
+      localStorage.getItem(STORAGE_KEYS.SCROLL_POSITION);
+
     if (savedScroll) {
-      setTimeout(() => window.scrollTo({ top: parseInt(savedScroll), behavior: 'auto' }), 100);
+      later(
+        () => {
+          window.scrollTo({
+            top: parseInt(savedScroll, 10),
+            behavior: 'auto',
+          });
+        },
+        100
+      );
     }
-  }, []);
+  }, [later]);
 
   // ==================== DATA FETCHING ====================
   const loadMeetings = useCallback(async (params = {}) => {
@@ -277,6 +295,14 @@ const Meetings = () => {
     setSearchTerm(value);
     setPage(1);
   };
+
+  const handleViewMeetingActions = useCallback((meetingId) => {
+    navigate(`/meetings/${meetingId}?tab=actions`);
+  }, [navigate]);
+
+  const handleViewSeriesActions = useCallback((seriesId) => {
+    navigate(`/recurring-meetings/${seriesId}`);
+  }, [navigate]);
   
   const handleStatusFilterChange = (value) => {
     setStatusFilter(value);
@@ -335,6 +361,29 @@ const Meetings = () => {
     }
   };
 
+  const handleAddSeriesAction = async (series) => {
+    try {
+      const res = await api.get(`/recurring-meetings/${series.id}/occurrences`, { params: { limit: 50 } });
+      const target = pickActionTarget(res.data?.data || []);
+      if (!target) {
+        setSnackbar({ open: true, message: 'Generate an occurrence first, then add actions to it.', severity: 'info' });
+        return;
+      }
+      setSnackbar({
+        open: true,
+        message: `This action will be added to the ${formatDate(target.scheduled_date)} occurrence`,
+        severity: 'info',
+      });
+      await handleAddAction({ id: target.id, title: series.title });
+    } catch (err) {
+      setSnackbar({
+        open: true,
+        message: err.response?.data?.detail || 'Could not find an occurrence for this series',
+        severity: 'error',
+      });
+    }
+  };
+
   const handleSaveAction = async (payload) => {
     setCreatingAction(true);
     setActionError(null);
@@ -346,6 +395,7 @@ const Meetings = () => {
       setSelectedMeetingForAction(null);
       meetingsAPI.clearCache();
       loadMeetings({ page, limit: rowsPerPage });
+      loadRecurringMeetings();
       return response.data;
     } catch (err) {
       const errorMessage = err.response?.data?.detail || err.message || 'Failed to create action';
@@ -559,7 +609,7 @@ const Meetings = () => {
             <Tab 
               label={
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
-                  <span>Regular</span>
+                  <span>One-off</span>
                   {regularMeetingsCount > 0 && (
                     <Chip 
                       label={regularMeetingsCount} 
@@ -605,7 +655,7 @@ const Meetings = () => {
           </Tabs>
         </Paper>
         
-        {/* ==================== REGULAR MEETINGS TAB ==================== */}
+        {/* ==================== ONE-OFF MEETINGS TAB ==================== */}
         <TabPanel value={tabValue} index={0}>
           <Paper elevation={0} sx={{ 
             p: isMobile ? 1 : 2.5, 
@@ -829,6 +879,8 @@ const Meetings = () => {
                       onEdit={(id) => navigate(`/meetings/${id}/edit`)} 
                       onNotify={handleNotifyClick}
                       onGenerateMeeting={handleGenerateMeeting}
+                      onViewMeetingActions={handleViewMeetingActions}
+                      onViewSeriesActions={handleViewSeriesActions} 
                       onAddAction={handleAddAction}
                       isDarkMode={isDarkMode}
                     />
@@ -922,6 +974,7 @@ const Meetings = () => {
               onView={(id) => navigate(`/recurring-meetings/${id}`)}
               onEdit={(id) => navigate(`/recurring-meetings/${id}/edit`)}
               onGenerate={handleGenerateMeeting}
+              onAddAction={handleAddSeriesAction}
               isDarkMode={isDarkMode}
             />
           )}

@@ -3,6 +3,8 @@
 
 import uuid
 import logging
+from email.message import EmailMessage
+from email.utils import formataddr
 from typing import Optional, List
 from datetime import datetime
 from jinja2 import Environment, FileSystemLoader
@@ -10,6 +12,7 @@ from jinja2 import Environment, FileSystemLoader
 from fastapi import APIRouter, Depends, HTTPException, status, Query, Request
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 from sqlalchemy import select, and_, or_, desc, func
 from pydantic import BaseModel, Field
 
@@ -18,6 +21,7 @@ from app.core.config import settings
 from app.db.session import get_db
 from app.models.user import User
 from app.models.meetings.action_tracker import MeetingParticipant, Meeting
+from app.services.notification_service import NotificationService
 from app.models.notification import (
     Notification,
     NotificationChannel,
@@ -29,14 +33,13 @@ from app.services.email_service import email_service
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# Setup Jinja2 environment
-jinja_env = Environment(loader=FileSystemLoader("app/templates"))
 
 # 1x1 transparent PNG pixel
 _TRANSPARENT_PIXEL = bytes.fromhex(
     "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
     "0000000a4944415478da6360000002000155273de50000000049454e44ae426082"
 )
+
 
 # ========== REQUEST MODELS ==========
 
@@ -133,33 +136,12 @@ async def lookup_participants_by_ids(
             found_ids.add(p.id)
             logger.info(f"      ✅ Found: {p.id} ({p.name})")
 
+    # ============================================    
     # ============================================
-    # METHOD 2: Try to find by created_by_id (User ID)
-    # ============================================
-    if len(participants_found) < len(participant_ids):
-        logger.info("   🔍 METHOD 2: Looking up by created_by_id (User ID)...")
-
-        query = select(MeetingParticipant).where(
-            MeetingParticipant.created_by_id.in_(participant_ids),
-            MeetingParticipant.meeting_id == meeting_id,
-            MeetingParticipant.is_active == True
-        )
-        result = await db.execute(query)
-        participants = result.scalars().all()
-
-        for p in participants:
-            if p.id not in found_ids:
-                participants_found.append(p)
-                found_ids.add(p.id)
-                logger.info(
-                    f"      ✅ Found: {p.id} ({p.name}) created_by_id={p.created_by_id}"
-                )
-
-    # ============================================
-    # METHOD 3: Try to find by email (if the ID is actually an email)
+    # METHOD 2: Try to find by email (if the ID is actually an email)
     # ============================================
     if len(participants_found) < len(participant_ids):
-        logger.info("   🔍 METHOD 3: Looking up by email...")
+        logger.info("   🔍 METHOD 2: Looking up by email...")
 
         for pid in participant_ids:
             # Check if the ID looks like an email (contains @)
@@ -178,10 +160,10 @@ async def lookup_participants_by_ids(
                     logger.info(f"      ✅ Found: {participant.id} ({participant.name}) email={pid}")
 
     # ============================================
-    # METHOD 4: Try to find by User.id through email match
+    # METHOD 3: Try to find by User.id through email match
     # ============================================
     if len(participants_found) < len(participant_ids):
-        logger.info("   🔍 METHOD 4: Looking up by User.id (via email match)...")
+        logger.info("   🔍 METHOD 3: Looking up by User.id (via email match)...")
 
         # Get users with matching IDs
         user_result = await db.execute(
@@ -247,23 +229,7 @@ async def get_participant_email(
         email = participant.email
         logger.debug(f"      ✓ Email from participant.email: {email}")
         return email, name
-
-    # Try 2: created_by_id (User who created this participant)
-    created_by_id = getattr(participant, 'created_by_id', None)
-    if created_by_id:
-        user_result = await db.execute(
-            select(User).where(User.id == created_by_id)
-        )
-        user = user_result.scalar_one_or_none()
-        if user and user.email and "@" in user.email:
-            email = user.email
-            name = getattr(user, 'full_name', name) or getattr(user, 'username', name)
-            logger.debug(f"      ✓ Email from User (created_by_id): {email}")
-            return email, name
-
-    logger.warning(f"      ✗ No email found for participant: {name}")
-    return email, name
-
+    
 
 # ========== SEND NOTIFICATION ENDPOINT ==========
 
@@ -313,7 +279,13 @@ async def send_meeting_notification(
 
     logger.info("🔍 Fetching meeting details...")
     meeting_result = await db.execute(
-        select(Meeting).where(Meeting.id == request.meeting_id)
+        select(Meeting)
+        .options(
+            selectinload(Meeting.participants),
+            selectinload(Meeting.created_by),
+            selectinload(Meeting.status),
+        )
+        .where(Meeting.id == request.meeting_id)
     )
     meeting = meeting_result.scalar_one_or_none()
 
@@ -409,157 +381,46 @@ async def send_meeting_notification(
     }
 
     base_frontend_url = getattr(settings, 'FRONTEND_URL', 'http://localhost:3000').rstrip('/')
-    meeting_detail_url = f"{base_frontend_url}/meetings/{request.meeting_id}"
-
+    
     # ========== SEND EMAILS ==========
     if "email" in request.notification_type:
-        logger.info("📧 SENDING EMAILS...\n")
-
         for participant in participants_from_db:
-            notification_id = uuid.uuid4()
+            name = getattr(participant, "name", None) or "Participant"
+            email = (participant.email or "").strip()
 
-            try:
-                target_email, name = await get_participant_email(db, participant)
-
-                if not target_email or "@" not in target_email:
-                    logger.warning(
-                        f"   ⚠️ SKIP: {name} - No valid email address"
-                    )
-                    results["total_failed"] += 1
-                    results["by_channel"]["email"]["failed"] += 1
-                    results["details"].append({
-                        "participant_id": str(participant.id),
-                        "name": name,
-                        "channel": "email",
-                        "status": "failed",
-                        "error": "No valid email address on file"
-                    })
-                    continue
-
-                logger.info(f"   → Sending to: {target_email} ({name})")
-
-                meeting_title = getattr(meeting, 'title', 'Upcoming Meeting')
-                email_subject = f"Meeting Reminder: {meeting_title}"
-
-                try:
-                    template = jinja_env.get_template("email/meeting_reminder.html")
-                    email_body = template.render(
-                        participant_name=name,
-                        meeting_title=meeting_title,
-                        meeting_datetime=getattr(meeting, 'start_time', datetime.now()).strftime(
-                            "%B %d, %Y at %I:%M %p"
-                        ) if meeting and getattr(meeting, 'start_time', None) else "TBD",
-                        location=getattr(meeting, 'location_text', 'N/A') if meeting else 'N/A',
-                        meeting_detail_link=meeting_detail_url,
-                        primary_color="#1e40af",
-                        project_name="Action Tracker",
-                        custom_message=request.custom_message
-                    )
-                except Exception as t_err:
-                    logger.warning(f"   ⚠️ Template load failed: {t_err}, using fallback")
-                    email_body = f"""
-                    <html>
-                        <body style="font-family: Arial, sans-serif; color: #333;">
-                            <div style="max-width: 600px; margin: 0 auto;">
-                                <h2 style="color: #1e40af;">Meeting Notification</h2>
-                                <p>Dear {name},</p>
-                                <p>You have been invited to: <strong>{meeting_title}</strong></p>
-                                <p>Date: {getattr(meeting, 'start_time', 'TBD')}</p>
-                                <p>Location: {getattr(meeting, 'location_text', 'N/A')}</p>
-                                {f'<div style="background-color: #f5f5f5; padding: 15px; border-left: 4px solid #1e40af; margin: 20px 0;"><strong>Message:</strong><p>{request.custom_message}</p></div>' if request.custom_message else ''}
-                                <p style="margin-top: 20px;">
-                                    <a href="{meeting_detail_url}" style="background-color: #1e40af; color: #ffffff; padding: 10px 15px; text-decoration: none; border-radius: 4px;">View Meeting Details</a>
-                                </p>
-                            </div>
-                        </body>
-                    </html>
-                    """
-
-                email_result = await email_service.send_email(
-                    to_email=target_email,
-                    subject=email_subject,
-                    html_content=email_body
-                )
-
-                category_val = getattr(NotificationCategory, 'MEETING', 
-                                     getattr(NotificationCategory, 'GENERAL', None))
-
-                if email_result.get("success"):
-                    notification = Notification(
-                        id=notification_id,
-                        user_id=current_user.id,
-                        participant_id=participant.id,
-                        meeting_id=request.meeting_id,
-                        channel=NotificationChannel.EMAIL,
-                        recipient=target_email,
-                        recipient_name=name,
-                        subject=email_subject,
-                        content=request.custom_message or email_subject,
-                        template_name="email/meeting_reminder.html",
-                        status=NotificationStatus.SUCCESSFUL,
-                        sent_at=datetime.now(),
-                        category=category_val,
-                    )
-                    db.add(notification)
-                    await db.commit()
-
-                    results["total_sent"] += 1
-                    results["by_channel"]["email"]["sent"] += 1
-                    results["details"].append({
-                        "participant_id": str(participant.id),
-                        "name": name,
-                        "email": target_email,
-                        "channel": "email",
-                        "status": "success",
-                        "notification_id": str(notification_id)
-                    })
-                    logger.info(f"      ✅ SUCCESS: {notification_id}")
-                else:
-                    notification = Notification(
-                        id=notification_id,
-                        user_id=current_user.id,
-                        participant_id=participant.id,
-                        meeting_id=request.meeting_id,
-                        channel=NotificationChannel.EMAIL,
-                        recipient=target_email,
-                        recipient_name=name,
-                        subject=email_subject,
-                        content=request.custom_message or email_subject,
-                        template_name="email/meeting_reminder.html",
-                        status=NotificationStatus.FAILED,
-                        error_message=email_result.get("message", "Unknown error"),
-                        category=category_val,
-                    )
-                    db.add(notification)
-                    await db.commit()
-
-                    results["total_failed"] += 1
-                    results["by_channel"]["email"]["failed"] += 1
-                    results["details"].append({
-                        "participant_id": str(participant.id),
-                        "name": name,
-                        "email": target_email,
-                        "channel": "email",
-                        "status": "failed",
-                        "error": email_result.get("message"),
-                        "notification_id": str(notification_id)
-                    })
-                    logger.error(f"      ❌ FAILED: {email_result.get('message')}")
-
-            except Exception as e:
-                logger.error(f"   ❌ EXCEPTION: {str(e)}")
-                await db.rollback()
+            if "@" not in email:
                 results["total_failed"] += 1
                 results["by_channel"]["email"]["failed"] += 1
                 results["details"].append({
-                    "participant_id": str(participant.id),
-                    "channel": "email",
-                    "status": "failed",
-                    "error": str(e),
-                    "notification_id": str(notification_id)
+                    "participant_id": str(participant.id), "name": name,
+                    "channel": "email", "status": "failed",
+                    "error": "No valid email address on file",
                 })
+                continue
 
-        logger.info("")
+            try:
+                outcome = await NotificationService.send_meeting_invitation(
+                    db=db,
+                    meeting=meeting,
+                    participant=participant,
+                    custom_message=request.custom_message,
+                    channel=NotificationChannel.EMAIL,
+                    user_id=current_user.id,
+                )
+                ok = bool(outcome.get("success"))
+            except Exception as e:
+                logger.error("Manual notification failed for %s: %s", email, e, exc_info=True)
+                await db.rollback()
+                outcome, ok = {"error": str(e)}, False
+
+            results["total_sent" if ok else "total_failed"] += 1
+            results["by_channel"]["email"]["sent" if ok else "failed"] += 1
+            results["details"].append({
+                "participant_id": str(participant.id), "name": name, "email": email,
+                "channel": "email", "status": "success" if ok else "failed",
+                "error": None if ok else outcome.get("error"),
+                "notification_id": outcome.get("notification_id"),
+            })
 
     # ========== SEND WHATSAPP (stub) ==========
     if "whatsapp" in request.notification_type:

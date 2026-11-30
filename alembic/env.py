@@ -8,8 +8,11 @@ from urllib.parse import urlparse
 import os
 
 from dotenv import load_dotenv
+from sqlalchemy.engine import make_url
 from sqlalchemy import create_engine, text, pool  # Add pool here
 from alembic import context
+from app.models.notification import Notification  # noqa: F401
+from app.services.action_due_reminders import ActionDueReminder  # noqa: F401
 
 # ==================== PATH & ENVIRONMENT SETUP ====================
 project_root = Path(__file__).parent.parent
@@ -50,7 +53,7 @@ def get_sync_url(async_url: str) -> str:
 SYNC_DATABASE_URL = get_sync_url(DATABASE_URL)
 
 print(f"🔍 Database Type: {DB_TYPE}")
-print(f"📌 Alembic using sync URL: {SYNC_DATABASE_URL}")
+print(f"📌 Alembic using sync URL: {make_url(SYNC_DATABASE_URL).render_as_string(hide_password=True)}")
 
 # ==================== ALEMBIC CONFIG ====================
 config = context.config

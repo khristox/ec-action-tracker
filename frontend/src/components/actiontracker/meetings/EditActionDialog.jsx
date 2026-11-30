@@ -36,7 +36,7 @@ import { useDispatch } from 'react-redux';
 import { updateAction } from '../../../../store/slices/actionTracker/actionSlice';
 import { format, isValid, parseISO } from 'date-fns';
 import PersonsImplementingEditor from './PersonsImplementingEditor';
-import { parsePersonsFromAction, buildPersonsPayload } from './components/personsImplementing';
+import { parsePersonsFromAction, buildPersonsPayload } from './personsImplementing';
 
 // Validation helper
 const validateForm = (data) => {
@@ -55,9 +55,7 @@ const validateForm = (data) => {
       const date = new Date(data.due_date);
       if (!isValid(date)) {
         errors.due_date = 'Invalid date format';
-      } else if (date < new Date()) {
-        errors.due_date = 'Due date must be in the future';
-      }
+      } 
     } catch (e) {
       errors.due_date = 'Invalid date format';
     }
@@ -74,11 +72,60 @@ const validateForm = (data) => {
   return errors;
 };
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+const isValidPhone = (phone) => {
+  if (typeof phone !== 'string' || !phone.trim()) {
+    return false;
+  }
+
+  return phone.replace(/\D/g, '').length >= 7;
+};
+
+const validateImplementers = (persons) => {
+  if (!Array.isArray(persons) || persons.length === 0) {
+    return 'At least one person implementing the action is required';
+  }
+
+  for (let index = 0; index < persons.length; index += 1) {
+    const person = persons[index];
+
+    const name =
+      typeof person?.name === 'string'
+        ? person.name.trim()
+        : '';
+
+    const email =
+      typeof person?.email === 'string'
+        ? person.email.trim()
+        : '';
+
+    const phone =
+      typeof person?.phone === 'string'
+        ? person.phone.trim()
+        : '';
+
+    if (!name) {
+      return `Implementer ${index + 1}: name is required`;
+    }
+
+    if (!EMAIL_REGEX.test(email)) {
+      return `Implementer ${index + 1}: valid email is required`;
+    }
+
+    if (!isValidPhone(phone)) {
+      return `Implementer ${index + 1}: valid phone number is required`;
+    }
+  }
+
+  return null;
+};
+
 // meetingId isn't always available to whatever screen opens this dialog,
 // so it falls back to action.meeting_id when not passed explicitly. The
 // AssignToSelector used inside PersonsImplementingEditor needs *some*
 // meeting context to scope its participant search correctly.
-const EditActionDialog = ({ open, action, onClose, onSave, meetingId }) => {
+const EditActionDialog = ({ open, action, onClose, onSave, onRefreshAction, meetingId }) => {
   const theme = useTheme();
   const isDarkMode = theme.palette.mode === 'dark';
   const dispatch = useDispatch();
@@ -157,37 +204,44 @@ const EditActionDialog = ({ open, action, onClose, onSave, meetingId }) => {
     }
   };
 
-  const handleRefresh = () => {
-    // Close and reopen the dialog to reload the action data
-    if (onClose) onClose();
-    // Small delay then reopen
-    setTimeout(() => {
-      setActionNotFound(false);
-      setError(null);
-    }, 300);
+  const handleRefresh = async () => {
+    setActionNotFound(false);
+    setError(null);
+
+    if (onRefreshAction) {
+      await onRefreshAction(action?.id);
+    }
   };
 
   const handleSubmit = async () => {
-    // Check if action exists
     if (!action || !action.id) {
       setError('Action ID is missing. Please refresh and try again.');
       return;
     }
 
-    
-
-    // Validate all fields
+    // Validate standard fields
     const errors = validateForm(formData);
+
+    // Validate persons implementing
+    const implementerError = validateImplementers(
+      formData.persons_implementing
+    );
+
+    if (implementerError) {
+      errors.persons_implementing = implementerError;
+    }
+
     setValidationErrors(errors);
-    
+
     const allTouched = Object.keys(formData).reduce((acc, key) => {
       acc[key] = true;
       return acc;
     }, {});
+
     setTouched(allTouched);
 
     if (Object.keys(errors).length > 0) {
-      setError('Please fix the validation errors before saving');
+      setError('Please fix the validation errors before saving.');
       return;
     }
 
@@ -207,20 +261,17 @@ const EditActionDialog = ({ open, action, onClose, onSave, meetingId }) => {
         ...buildPersonsPayload(formData.persons_implementing)
       };
 
-      console.log('📤 Updating action with payload:', payload);
-      console.log('📤 Action ID:', action.id);
-
+      
       const result = await dispatch(updateAction({ 
         id: action.id, 
         actionData: payload 
       })).unwrap();
       
-      console.log('✅ Action updated successfully:', result);
-      
+            
       if (onSave) onSave();
+      
       onClose();
     } catch (err) {
-      console.error('❌ Error updating action:', err);
       
       // Check if it's a 404 error
       if (err.response?.status === 404) {
@@ -558,7 +609,11 @@ const EditActionDialog = ({ open, action, onClose, onSave, meetingId }) => {
                 value={formData.due_date}
                 onChange={handleChange}
                 onBlur={handleBlur}
-                helperText={touched.due_date && validationErrors.due_date ? validationErrors.due_date : 'Select new due date (optional)'}
+                helperText={
+                  touched.due_date && validationErrors.due_date
+                    ? validationErrors.due_date
+                    : 'Select a due date — past and future dates are allowed'
+                }
                 error={touched.due_date && !!validationErrors.due_date}
                 InputLabelProps={{ shrink: true }}
                 disabled={loading}
@@ -632,7 +687,7 @@ const EditActionDialog = ({ open, action, onClose, onSave, meetingId }) => {
         <Button
           variant="contained"
           onClick={handleSubmit}
-          disabled={loading || !isFormValid()}
+          disabled={loading || actionNotFound}
           startIcon={loading ? <CircularProgress size={16} color="inherit" /> : <Save />}
           sx={{
             borderRadius: '8px',

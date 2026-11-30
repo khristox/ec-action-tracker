@@ -1,0 +1,102 @@
+{% extends "base.html" %}
+
+{% block content %}
+
+<p>Dear <strong>{{ participant_name | default('Participant') }}</strong>,</p>
+
+<p>
+    You have been invited to the following meeting{% if created_by_name %}
+    by <strong>{{ created_by_name }}</strong>{% endif %}:
+</p>
+
+{% if custom_message %}
+<div class="info-box">{{ custom_message }}</div>
+{% endif %}
+
+<div class="meeting-details">
+
+    <h3>{{ meeting_title | default('Untitled meeting') }}</h3>
+
+    {% if meeting_description %}
+    <p style="margin: 0 0 12px;">{{ meeting_description }}</p>
+    {% endif %}
+
+    <div class="detail-row">
+        <span class="detail-label">📅 Date:</span>
+        <span class="detail-value">{{ meeting_date | default('To be confirmed') }}</span>
+    </div>
+
+    <div class="detail-row">
+        <span class="detail-label">🕒 Time:</span>
+        <span class="detail-value">{{ meeting_time | default('To be confirmed') }}</span>
+    </div>
+
+    {% if platform == 'physical' or platform == 'hybrid' %}
+    <div class="detail-row">
+        <span class="detail-label">📍 Location:</span>
+        <span class="detail-value">{{ location | default('To be confirmed') }}</span>
+    </div>
+    {% endif %}
+
+    {% if platform != 'physical' and meeting_link %}
+    <div class="detail-row">
+        <span class="detail-label">🔗 Link:</span>
+        <span class="detail-value"><a href="{{ meeting_link }}">{{ meeting_link }}</a></span>
+    </div>
+    {% if passcode %}
+    <div class="detail-row">
+        <span class="detail-label">🔑 Passcode:</span>
+        <span class="detail-value">{{ passcode }}</span>
+    </div>
+    {% endif %}
+    {% endif %}
+
+    {% if participants_count %}
+    <div class="detail-row">
+        <span class="detail-label">👥 Participants:</span>
+        <span class="detail-value">{{ participants_count }}</span>
+    </div>
+    {% endif %}
+
+</div>
+
+{% if agenda %}
+<div class="info-box">
+    <strong>Agenda</strong>
+    <div style="margin-top: 6px; white-space: pre-line;">{{ agenda }}</div>
+</div>
+{% endif %}
+
+{% if platform != 'physical' and meeting_link %}
+<div style="text-align: center; margin: 20px 0;">
+    <a href="{{ meeting_link }}" class="button"
+       style="display:inline-block;background:{{ primary_color | default('#1e40af') }};color:#ffffff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:600;">
+        Join Meeting
+    </a>
+</div>
+{% endif %}
+
+{% if meeting_detail_link %}
+<div style="text-align: center; margin: 24px 0;">
+    <a href="{{ meeting_detail_link }}" class="button"
+       style="display:inline-block;background:{{ primary_color | default('#1e40af') }};color:#ffffff;padding:12px 24px;border-radius:6px;text-decoration:none;font-weight:600;">
+        View meeting details
+    </a>
+</div>
+<p style="font-size: 12px; color: #6b7280; text-align: center;">
+    Or copy this link: <a href="{{ meeting_detail_link }}">{{ meeting_detail_link }}</a>
+</p>
+{% endif %}
+
+<p>We look forward to your participation.</p>
+
+<p>
+    Best regards,<br>
+    <strong>{{ project_name | default('Action Tracker') }} Team</strong>
+</p>
+
+{% if support_email %}
+<p style="font-size: 12px; color: #6b7280;">Questions? Contact {{ support_email }}.</p>
+{% endif %}
+
+{% endblock %}

@@ -4,14 +4,17 @@ import asyncio
 import logging
 import smtplib
 import socket
+import re
+import html as html_lib
 from datetime import datetime, timedelta, timezone
+from email.mime.image import MIMEImage
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Optional, Dict, Any
 import jwt
 from tenacity import retry, stop_after_attempt, wait_exponential
 from app.core.config import settings
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -84,6 +87,13 @@ class EmailConfig:
         
         return True
 
+def _html_to_text(html_content: str) -> str:
+        text = re.sub(r'(?is)<(script|style).*?>.*?</\1>', '', html_content)
+        text = re.sub(r'(?is)<a\s+[^>]*href="([^"]+)"[^>]*>(.*?)</a>', r'\2 (\1)', text)
+        text = re.sub(r'(?i)<br\s*/?>|</p>|</div>|</h[1-6]>|</tr>|</li>', '\n', text)
+        text = re.sub(r'<[^>]+>', '', text)
+        text = html_lib.unescape(text)
+        return re.sub(r'\n\s*\n+', '\n\n', text).strip()
 
 class EmailService:
     """Email service with async support and automatic retry logic"""
@@ -94,7 +104,9 @@ class EmailService:
         # Setup Jinja2 for templates
         templates_path = Path(__file__).parent.parent / "templates" / "email"
         if templates_path.exists():
-            self.jinja_env = Environment(loader=FileSystemLoader(templates_path))
+            self.jinja_env = Environment(loader=FileSystemLoader(templates_path),
+            autoescape=select_autoescape(['html', 'xml']),
+            )
             logger.info(f"✅ Email templates loaded from: {templates_path}")
         else:
             self.jinja_env = None
@@ -105,16 +117,23 @@ class EmailService:
         return self.config.is_configured
     
     def render_template(self, template_name: str, context: Dict[str, Any]) -> str:
-        """Render email template with context"""
         if not self.jinja_env:
-            logger.warning(f"Template environment not configured, using fallback HTML")
+            logger.warning("Template environment not configured")
             return ""
-        
         try:
+            defaults = {
+                "year": datetime.now().year,
+                "project_name": settings.PROJECT_NAME,
+                "frontend_url": (getattr(settings, "FRONTEND_URL", "") or "").rstrip("/"),
+                "primary_color": "#1e40af",
+                "primary_color_dark": "#1e3a8a",
+                "header_title": "",
+                "header_subtitle": "",
+            }
             template = self.jinja_env.get_template(template_name)
-            return template.render(**context)
+            return template.render(**{**defaults, **context})
         except Exception as e:
-            logger.error(f"Template rendering error for {template_name}: {e}")
+            logger.error(f"Template rendering error for {template_name}: {e}", exc_info=True)
             return ""
     
     def _clean_base_url(self, url: str) -> str:
@@ -160,124 +179,87 @@ class EmailService:
         wait=wait_exponential(multiplier=1, min=4, max=10),
         reraise=True
     )
-    def _send_email_sync(self, to_email: str, subject: str, html_content: str) -> tuple[bool, str]:
-        """
-        Send email via SMTP with automatic retry on timeout.
-        Returns: (success: bool, message: str)
-        """
+    
+    def _build_message(self, to_email: str, subject: str, html_content: str,
+                       logo_info: Optional[Dict[str, Any]] = None) -> MIMEMultipart:
+        message = MIMEMultipart('alternative')
+        message['Subject'] = subject
+        message['From'] = f"{self.config.from_name} <{self.config.from_email}>"
+        message['To'] = to_email
+        message['List-Unsubscribe'] = f"<mailto:{self.config.from_email}?subject=unsubscribe>"
+        message['Auto-Submitted'] = 'auto-generated'
+        message['X-Mailer'] = 'Action Tracker API'
+
+        message.attach(MIMEText(_html_to_text(html_content), 'plain', 'utf-8'))
+
+        if logo_info and logo_info.get('type') == 'cid' and logo_info.get('data'):
+            related = MIMEMultipart('related')
+            related.attach(MIMEText(html_content, 'html', 'utf-8'))
+            subtype = (logo_info.get('mime_type') or 'image/png').split('/')[-1]
+            img = MIMEImage(logo_info['data'], _subtype=subtype)
+            img.add_header('Content-ID', f"<{logo_info['cid']}>")
+            img.add_header('Content-Disposition', 'inline', filename=f'logo.{subtype}')
+            related.attach(img)
+            message.attach(related)
+        else:
+            message.attach(MIMEText(html_content, 'html', 'utf-8'))
+        return message
+
+    @retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=4, max=10), reraise=True)
+    def _send_email_sync(self, to_email: str, subject: str, html_content: str,
+                         logo_info: Optional[Dict[str, Any]] = None) -> tuple[bool, str]:
+        server = None
         try:
-            # Create message
-            message = MIMEMultipart('alternative')
-            message['Subject'] = subject
-            message['From'] = f"{self.config.from_name} <{self.config.from_email}>"
-            message['To'] = to_email
-            message.attach(MIMEText(html_content, 'html'))
-            
-            # Add anti-spam headers
-            message['List-Unsubscribe'] = f"<mailto:{self.config.from_email}?subject=unsubscribe>"
-            message['Auto-Submitted'] = 'auto-generated'
-            message['X-Priority'] = '3'
-            message['X-Mailer'] = 'Action Tracker API'
-            
-            # Log connection attempt
+            message = self._build_message(to_email, subject, html_content, logo_info)
+
             mode = "SSL" if self.config.use_ssl else "STARTTLS" if self.config.use_tls else "Plain"
             logger.info(f"📧 Connecting to SMTP: {self.config.host}:{self.config.port} ({mode})")
-            
-            # Establish connection based on configuration
+
             if self.config.use_ssl:
-                # SSL connection (port 465)
-                server = smtplib.SMTP_SSL(
-                    self.config.host,
-                    self.config.port,
-                    timeout=self.config.timeout
-                )
-                logger.debug("✅ Connected via SSL")
+                server = smtplib.SMTP_SSL(self.config.host, self.config.port, timeout=self.config.timeout)
             else:
-                # Plain connection (port 25 or 587)
-                server = smtplib.SMTP(
-                    self.config.host,
-                    self.config.port,
-                    timeout=self.config.timeout
-                )
-                logger.debug("✅ Connected via SMTP")
-                
-                # Upgrade to TLS if configured (for port 587)
+                server = smtplib.SMTP(self.config.host, self.config.port, timeout=self.config.timeout)
                 if self.config.use_tls:
-                    try:
-                        # Try with timeout parameter (Python 3.9+)
-                        server.starttls(timeout=self.config.timeout)
-                        logger.debug("✅ Upgraded to TLS with timeout")
-                    except TypeError:
-                        # Fallback for older Python versions
-                        server.starttls()
-                        logger.debug("✅ Upgraded to TLS (without timeout parameter)")
-                    except Exception as e:
-                        logger.error(f"❌ TLS upgrade failed: {e}")
-                        raise
-            
-            # Login with credentials
-            logger.debug(f"🔐 Authenticating as {self.config.username}")
+                    server.starttls()
+
             server.login(self.config.username, self.config.password)
-            logger.debug("✅ Authentication successful")
-            
-            # Send email
-            server.sendmail(
-                self.config.from_email,
-                to_email,
-                message.as_string()
-            )
-            server.quit()
-            
+            server.sendmail(self.config.from_email, to_email, message.as_string())
+
             logger.info(f"✅ Email sent successfully to {to_email}")
             return True, "Email sent successfully"
-            
+
         except smtplib.SMTPAuthenticationError as e:
             logger.error(f"❌ SMTP authentication failed: {e}")
-            logger.error(f"   Username: {self.config.username}")
-            logger.error(f"   Password length: {len(self.config.password) if self.config.password else 0}")
-            logger.error(f"   Please check EMAIL_USER and EMAIL_PASSWORD in .env")
-            return False, f"SMTP authentication failed: {str(e)}"
-            
+            return False, f"SMTP authentication failed: {e}"
         except socket.timeout as e:
-            logger.error(f"❌ SMTP connection timeout ({self.config.timeout}s): {e}")
-            logger.error(f"   Host: {self.config.host}")
-            logger.error(f"   Port: {self.config.port}")
-            logger.error(f"   Check if the server is reachable and firewall allows the connection")
-            raise  # Tenacity will retry
-            
+            logger.error(f"❌ SMTP timeout ({self.config.timeout}s) to {self.config.host}:{self.config.port}")
+            raise          # tenacity retries
         except smtplib.SMTPException as e:
             logger.error(f"❌ SMTP error: {e}")
-            return False, f"SMTP error: {str(e)}"
-            
+            return False, f"SMTP error: {e}"
         except Exception as e:
-            logger.error(f"❌ Email send error: {str(e)}", exc_info=True)
-            raise  # Tenacity will retry
-    
-    async def send_email(
-        self,
-        to_email: str,
-        subject: str,
-        html_content: str
-    ) -> Dict[str, Any]:
-        """Send any email asynchronously"""
+            logger.error(f"❌ Email send error: {e}", exc_info=True)
+            raise          # tenacity retries
+        finally:
+            if server is not None:
+                try:
+                    server.quit()
+                except Exception:
+                    pass
+
+    async def send_email(self, to_email: str, subject: str, html_content: str,
+                         logo_info: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if not self.config.is_configured:
             logger.error("❌ Email service not configured - cannot send email")
             return {"success": False, "message": "Email service not configured"}
-        
         try:
-            loop = asyncio.get_event_loop()
+            loop = asyncio.get_running_loop()
             success, message = await loop.run_in_executor(
-                None,
-                self._send_email_sync,
-                to_email,
-                subject,
-                html_content
+                None, self._send_email_sync, to_email, subject, html_content, logo_info
             )
-            
             return {"success": success, "message": message}
-            
         except Exception as e:
-            logger.error(f"❌ Email send error: {str(e)}", exc_info=True)
+            logger.error(f"❌ Email send error: {e}", exc_info=True)
             return {"success": False, "message": str(e)}
     
     async def send_verification_email(

@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from app.services.email_service import email_service
+from app.services.logo_service import LogoService
+from app.services.notification_senders import CHANNEL_SENDERS
 from app.models.notification import (
     Notification, 
     NotificationChannel, 
@@ -18,6 +20,7 @@ from app.models.notification import (
     NotificationCategory
 )
 from app.models.meetings.action_tracker import Meeting, MeetingParticipant
+from app.core.time_utils import to_local, fmt_date
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -37,6 +40,22 @@ class NotificationService:
         org_name = NotificationService.get_organization_name()
         return org_name[:10] if len(org_name) > 10 else org_name
     
+    @staticmethod
+    def get_logo_for_email() -> Optional[Dict[str, Any]]:
+        return LogoService.get_logo_info()
+
+    @staticmethod
+    def get_frontend_url() -> str:
+        return (getattr(settings, "FRONTEND_URL", None) or "http://localhost:3000").rstrip("/")
+
+    @staticmethod
+    def meeting_url(meeting_id) -> str:
+        return f"{NotificationService.get_frontend_url()}/meetings/{meeting_id}"
+
+    @staticmethod
+    def action_url(action_id) -> str:
+        return f"{NotificationService.get_frontend_url()}/actions/{action_id}"
+
     @staticmethod
     def get_support_email() -> str:
         """Get support email from settings."""
@@ -65,59 +84,7 @@ class NotificationService:
                 return p
         return None
     
-    @staticmethod
-    def get_logo_for_email() -> Optional[Dict[str, Any]]:
-        """
-        Returns dict with 'url' or 'cid' + 'content' for proper embedding.
-        """
-        try:
-            from app.core.config import settings
-            
-            # 1. Preferred: Configured public URL (best for most clients)
-            logo_url = getattr(settings, 'LOGO_URL', None)
-            if logo_url and logo_url.startswith(('http://', 'https://')):
-                logger.info(f"✅ Using public LOGO_URL: {logo_url}")
-                return {"type": "url", "value": logo_url}
-            
-            # 2. Try to find local file and prepare for CID embedding
-            logo_path = NotificationService._find_logo_file()
-            if logo_path and logo_path.exists():
-                logger.info(f"✅ Found logo file: {logo_path}")
-                with open(logo_path, 'rb') as f:
-                    image_data = f.read()
-                
-                ext = logo_path.suffix.lower()
-                mime_type = 'image/jpeg' if ext in ['.jpg', '.jpeg'] else 'image/png'
-                
-                cid = f"logo_{uuid.uuid4().hex[:8]}"
-                
-                return {
-                    "type": "cid",
-                    "cid": cid,
-                    "mime_type": mime_type,
-                    "data": image_data,  # raw bytes
-                    "base64": base64.b64encode(image_data).decode('utf-8'),
-                    "value": f"data:{mime_type};base64,{base64.b64encode(image_data).decode('utf-8')}"  # For template
-                }
-            
-            # 3. Fallback: Use a text-based SVG (always works)
-            org_name = NotificationService.get_organization_name()
-            svg_data = f'''<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60">
-                <rect width="200" height="60" rx="8" fill="#1e293b"/>
-                <text x="20" y="38" font-family="Arial, sans-serif" font-size="20" fill="white" font-weight="bold">{org_name}</text>
-            </svg>'''
-            svg_base64 = base64.b64encode(svg_data.encode('utf-8')).decode('utf-8')
-            
-            logger.info(f"✅ Using SVG text logo for: {org_name}")
-            return {
-                "type": "url",
-                "value": f"data:image/svg+xml;base64,{svg_base64}"
-            }
-            
-        except Exception as e:
-            logger.error(f"Error preparing logo: {e}")
-            return None
-    
+        
     @staticmethod
     def convert_to_serializable(obj):
         """Convert asyncpg UUID and other non-serializable objects to strings."""
@@ -273,28 +240,18 @@ class NotificationService:
             # Prepare meeting data
             meeting_id_str = NotificationService.convert_to_serializable(meeting.id)
             
-            meeting_date = "Date TBD"
-            if hasattr(meeting, 'meeting_date') and meeting.meeting_date:
-                try:
-                    meeting_date = meeting.meeting_date.strftime("%A, %B %d, %Y")
-                except:
-                    meeting_date = str(meeting.meeting_date)
-            
+            meeting_date = fmt_date(getattr(meeting, "meeting_date", None))
+
+            start_local = to_local(getattr(meeting, "start_time", None))
+            end_local = to_local(getattr(meeting, "end_time", None))
             meeting_time = "Time TBD"
-            if hasattr(meeting, 'start_time') and meeting.start_time:
-                try:
-                    start_time = meeting.start_time.strftime("%I:%M %p")
-                except:
-                    start_time = str(meeting.start_time)
-                
-                if hasattr(meeting, 'end_time') and meeting.end_time:
-                    try:
-                        end_time = meeting.end_time.strftime("%I:%M %p")
-                    except:
-                        end_time = str(meeting.end_time)
-                    meeting_time = f"{start_time} - {end_time}"
-                else:
-                    meeting_time = start_time
+            if start_local:
+                meeting_time = start_local.strftime("%I:%M %p")
+                if end_local:
+                    meeting_time += f" - {end_local.strftime('%I:%M %p')}"
+                tz_name = start_local.tzname()
+                if tz_name:
+                    meeting_time += f" {tz_name}"        # "03:00 PM - 04:30 PM EAT"
             
             participants_count = 0
             chairpersons_count = 0
@@ -314,8 +271,10 @@ class NotificationService:
             title = NotificationService.safe_get_attr(meeting, 'title', 'Meeting')
             description = NotificationService.safe_get_attr(meeting, 'description', '')
             location_text = NotificationService.safe_get_attr(meeting, 'location_text', 'Location TBD')
-            is_virtual = NotificationService.safe_get_attr(meeting, 'is_virtual', False)
             passcode = NotificationService.safe_get_attr(meeting, 'passcode', None)
+            platform = NotificationService.safe_get_attr(meeting, "platform", None) or "physical"
+            is_virtual = platform != "physical" or bool(meeting_link)
+            meeting_agenda = NotificationService.safe_get_attr(meeting, "agenda", "") or ""
             
             created_by_name = "System"
             if hasattr(meeting, 'created_by') and meeting.created_by:
@@ -356,55 +315,67 @@ class NotificationService:
                 "created_by_name": created_by_name,
                 "status_name": status_name,
                 "year": datetime.now().year,
-                "frontend_url": getattr(settings, 'FRONTEND_URL', 'http://localhost:8001'),
+                "frontend_url": NotificationService.get_frontend_url(),
+                "meeting_detail_link": NotificationService.meeting_url(meeting.id),
                 # Logo handling for template - extract the URL from logo_info
-                "logo_url": logo_info.get('value') if logo_info and isinstance(logo_info, dict) else None,
-                "logo_cid": logo_info.get('cid') if logo_info and isinstance(logo_info, dict) else None,
-                "logo_type": logo_info.get('type') if logo_info and isinstance(logo_info, dict) else None,
+                **LogoService.template_vars(logo_info),                
             }
             
-            # Set up Jinja2 environment
-            env = Environment(
-                loader=FileSystemLoader(str(template_dir)),
-                autoescape=select_autoescape(['html', 'xml'])
-            )
-            
-            # Determine template name
-            if channel == NotificationChannel.EMAIL:
-                template_name = 'email/meeting_invitation.html'
-            elif channel == NotificationChannel.SMS:
-                template_name = 'sms/meeting_invitation.txt'
-            elif channel == NotificationChannel.WHATSAPP:
-                template_name = 'whatsapp/meeting_invitation.txt'
-            else:
-                template_name = 'email/meeting_invitation.html'
-            
-            # Render the template
+            # ==================== RENDER ====================
+            detail_link = NotificationService.meeting_url(meeting.id)
+
             try:
-                template = env.get_template(template_name)
-                content = template.render(**template_data)
-                logger.info(f"Successfully rendered template: {template_name}")
+                if channel == NotificationChannel.EMAIL:
+                    template_name = "meeting_invitation"
+                    content = email_service.render_template(
+                        "meeting_invitation.html",
+                        {
+                            "title": "Meeting Invitation",
+                            "header_title": "📅 Meeting Invitation",
+                            "header_subtitle": title,
+                            "primary_color": "#1e40af",
+                            "primary_color_dark": "#1e3a8a",
+                            **LogoService.template_vars(logo_info),
+                            "project_name": organization_name,
+                            "organization_name": organization_name,
+                            "support_email": support_email,
+                            "participant_name": getattr(participant, "name", None) or "Participant",
+                            "meeting_title": title,
+                            "meeting_description": description,
+                            "meeting_date": meeting_date,
+                            "meeting_time": meeting_time,
+                            "location": location_text,
+                            "platform": platform,
+                            "is_virtual": is_virtual,
+                            "meeting_link": meeting_link,
+                            "passcode": passcode,
+                            "agenda": meeting_agenda,
+                            "participants_count": participants_count,
+                            "created_by_name": created_by_name,
+                            "custom_message": custom_message or "",
+                            "meeting_detail_link": detail_link,
+                        },
+                    )
+                    if not content:
+                        raise RuntimeError("meeting_invitation.html rendered empty (missing or invalid template)")
+                else:
+                    env = Environment(
+                        loader=FileSystemLoader(str(template_dir)),
+                        autoescape=select_autoescape(['html', 'xml']),
+                    )
+                    template_name = (
+                        'sms/meeting_invitation.txt'
+                        if channel == NotificationChannel.SMS
+                        else 'whatsapp/meeting_invitation.txt'
+                    )
+                    content = env.get_template(template_name).render(**template_data)
             except Exception as e:
-                logger.error(f"Failed to render template {template_name}: {e}")
-                import traceback
-                logger.error(traceback.format_exc())
-                
-                # Fallback content with organization name
-                content = f"""
-                <html>
-                <body>
-                    <h1>Meeting Invitation</h1>
-                    <p>Dear {participant.name if hasattr(participant, 'name') else 'Participant'},</p>
-                    <p>You are invited to: {title}</p>
-                    <p>Date: {meeting_date}</p>
-                    <p>Time: {meeting_time}</p>
-                    <p>Location: {location_text}</p>
-                    {f'<p>Join: <a href="{meeting_link}">{meeting_link}</a></p>' if meeting_link else ''}
-                    <hr>
-                    <p style="font-size: 12px; color: #666;">{organization_name} | Support: {support_email}</p>
-                </body>
-                </html>
-                """
+                logger.error(f"Failed to render invitation template: {e}", exc_info=True)
+                content = (
+                    f"<p>Dear {participant.name},</p><p>You are invited to: <strong>{title}</strong></p>"
+                    f"<p>Date: {meeting_date}<br>Time: {meeting_time}<br>Location: {location_text}</p>"
+                    f'<p><a href="{detail_link}">View meeting details</a></p>'
+                )
             
             # Get recipient
             if channel == NotificationChannel.EMAIL:
@@ -445,100 +416,113 @@ class NotificationService:
             
             # ===== SEND THE NOTIFICATION =====
             try:
-                if channel == NotificationChannel.EMAIL:
-                    # Send email - pass logo_info if needed by email service
-                    result = await email_service.send_email(
-                        to_email=recipient,
-                        subject=f"📅 Meeting Invitation: {title}",
-                        html_content=content
+                sender = CHANNEL_SENDERS.get(channel)
+
+                if not sender:
+                    error_message = f"Unsupported notification channel: {channel}"
+
+                    await NotificationService.update_notification_status(
+                        db=db,
+                        notification_id=notification_record.id,
+                        status=NotificationStatus.FAILED,
+                        error_message=error_message
                     )
-                    
-                    if result:
-                        # Update notification status to SUCCESSFUL
-                        await NotificationService.update_notification_status(
-                            db=db,
-                            notification_id=notification_record.id,
-                            status=NotificationStatus.SUCCESSFUL,
-                            sent_at=datetime.now()
-                        )
-                        
-                        logger.info(f"✅ Email sent successfully to {recipient}")
-                        
-                        return {
-                            "success": True,
-                            "content": content,
-                            "recipient": recipient,
-                            "subject": f"📅 Meeting Invitation: {title}",
-                            "notification_id": str(notification_record.id),
-                            "logo_used": logo_info is not None,
-                            "email_sent": True
-                        }
-                    else:
-                        # Update notification status to FAILED
+
+                    return {
+                        "success": False,
+                        "error": error_message,
+                        "notification_id": str(notification_record.id)
+                    }
+
+                subject = (
+                    f"📅 Meeting Invitation: {title}"
+                    if channel == NotificationChannel.EMAIL
+                    else None
+                )
+
+                logo_info=logo_info
+                send_result = await sender.send(
+                    recipient=recipient,
+                    subject=subject,
+                    content=content,
+                    logo_info=logo_info
+                )
+
+                if send_result.success:
+                    await NotificationService.update_notification_status(
+                        db=db,
+                        notification_id=notification_record.id,
+                        status=NotificationStatus.SUCCESSFUL,
+                        provider_message_id=send_result.provider_message_id,
+                        sent_at=datetime.now()
+                    )
+
+                    logger.info(
+                        f"✅ {channel.value} notification sent successfully "
+                        f"to {recipient}"
+                    )
+
+                    return {
+                        "success": True,
+                        "content": content,
+                        "recipient": recipient,
+                        "subject": subject,
+                        "notification_id": str(notification_record.id),
+                        "logo_used": logo_info is not None,
+                        "email_sent": channel == NotificationChannel.EMAIL,
+                    }
+
+                error_message = send_result.error or (
+                    f"{channel.value} sender returned failure"
+                )
+
+                await NotificationService.update_notification_status(
+                    db=db,
+                    notification_id=notification_record.id,
+                    status=NotificationStatus.FAILED,
+                    error_message=error_message,
+                    provider_message_id=send_result.provider_message_id,
+                )
+
+                logger.warning(
+                    f"⚠️ {channel.value} notification failed for {recipient}: "
+                    f"{error_message}"
+                )
+
+                return {
+                    "success": False,
+                    "error": error_message,
+                    "notification_id": str(notification_record.id)
+                }
+
+            except Exception as send_error:
+                logger.error(
+                    f"Failed to send {channel.value} notification: {send_error}",
+                    exc_info=True
+                )
+
+                if notification_record:
+                    try:
                         await NotificationService.update_notification_status(
                             db=db,
                             notification_id=notification_record.id,
                             status=NotificationStatus.FAILED,
-                            error_message="Email service returned failure"
+                            error_message=str(send_error)
                         )
-                        
-                        return {
-                            "success": False,
-                            "error": "Email service returned failure",
-                            "notification_id": str(notification_record.id)
-                        }
-                
-                elif channel == NotificationChannel.SMS:
-                    logger.warning("SMS sending not yet implemented")
-                    await NotificationService.update_notification_status(
-                        db=db,
-                        notification_id=notification_record.id,
-                        status=NotificationStatus.FAILED,
-                        error_message="SMS sending not implemented"
-                    )
-                    return {
-                        "success": False,
-                        "error": "SMS sending not implemented",
-                        "notification_id": str(notification_record.id)
-                    }
-                
-                elif channel == NotificationChannel.WHATSAPP:
-                    logger.warning("WhatsApp sending not yet implemented")
-                    await NotificationService.update_notification_status(
-                        db=db,
-                        notification_id=notification_record.id,
-                        status=NotificationStatus.FAILED,
-                        error_message="WhatsApp sending not implemented"
-                    )
-                    return {
-                        "success": False,
-                        "error": "WhatsApp sending not implemented",
-                        "notification_id": str(notification_record.id)
-                    }
-                
-                else:
-                    return {
-                        "success": False,
-                        "error": f"Unsupported channel: {channel}"
-                    }
-                
-            except Exception as send_error:
-                logger.error(f"Failed to send {channel.value}: {send_error}")
-                import traceback
-                logger.error(traceback.format_exc())
-                
-                if notification_record:
-                    await NotificationService.update_notification_status(
-                        db=db,
-                        notification_id=notification_record.id,
-                        status=NotificationStatus.FAILED,
-                        error_message=str(send_error)
-                    )
-                
+                    except Exception:
+                        logger.error(
+                            "Failed to update notification failure status",
+                            exc_info=True
+                        )
+
                 return {
                     "success": False,
                     "error": f"Failed to send {channel.value}: {str(send_error)}",
-                    "notification_id": str(notification_record.id) if notification_record else None
+                    "notification_id": (
+                        str(notification_record.id)
+                        if notification_record
+                        else None
+                    )
                 }
             
         except Exception as e:
@@ -558,3 +542,343 @@ class NotificationService:
                     pass
             
             return {"success": False, "error": str(e)}
+
+    @staticmethod
+    async def send_meeting_reminder(
+        db: AsyncSession,
+        meeting: Meeting,
+        participant: MeetingParticipant,
+        minutes_until: int,
+    ) -> Dict[str, Any]:
+        """
+        Send a pre-meeting reminder email and record the notification.
+
+        The reminder uses the same notification pipeline as meeting
+        invitations:
+
+            NotificationService
+                -> CHANNEL_SENDERS
+                -> EmailSender
+                -> EmailService
+                -> SMTP
+
+        This method deliberately does not send email directly through
+        email_service so that notification history and delivery status
+        remain consistent across all notification types.
+        """
+        notification_record = None
+
+        try:
+            # ---------------------------------------------------------
+            # Validate recipient
+            # ---------------------------------------------------------
+            recipient = NotificationService.safe_get_attr(
+                participant,
+                "email",
+                None,
+            )
+
+            if not recipient or not str(recipient).strip():
+                logger.warning(
+                    f"⚠️ Cannot send meeting reminder to "
+                    f"{getattr(participant, 'name', 'Participant')}: "
+                    f"no email address"
+                )
+
+                return {
+                    "success": False,
+                    "error": "Participant has no email address",
+                }
+
+            recipient = str(recipient).strip()
+
+            # ---------------------------------------------------------
+            # Organization / logo information
+            # ---------------------------------------------------------
+            organization_name = NotificationService.get_organization_name()
+            organization_short = NotificationService.get_organization_short()
+            support_email = NotificationService.get_support_email()
+            logo_info = NotificationService.get_logo_for_email()
+
+            
+            # ---------------------------------------------------------
+            # Meeting information
+            # ---------------------------------------------------------
+            title = NotificationService.safe_get_attr(
+                meeting,
+                "title",
+                "Meeting",
+            )
+
+            description = NotificationService.safe_get_attr(
+                meeting,
+                "description",
+                "",
+            )
+
+            location_text = NotificationService.safe_get_attr(
+                meeting,
+                "location_text",
+                "Location TBD",
+            )
+
+            platform = NotificationService.safe_get_attr(
+                meeting,
+                "platform",
+                None,
+            ) or "physical"
+
+            meeting_link = NotificationService.safe_get_attr(
+                meeting,
+                "meeting_link",
+                None,
+            )
+
+            if not meeting_link:
+                meeting_link = NotificationService.safe_get_attr(
+                    meeting,
+                    "virtual_link",
+                    None,
+                )
+
+            
+            meeting_date = fmt_date(getattr(meeting, "meeting_date", None))
+
+            start_local = to_local(getattr(meeting, "start_time", None))
+            end_local = to_local(getattr(meeting, "end_time", None))
+            formatted_start_time = start_local.strftime("%I:%M %p") if start_local else "TBD"
+            formatted_end_time = end_local.strftime("%I:%M %p") if end_local else "TBD"
+
+            meeting_datetime = f"{meeting_date} at {formatted_start_time}"
+            if end_local:
+                meeting_datetime += f" - {formatted_end_time}"
+            tz_name = start_local.tzname() if start_local else None
+            if tz_name:
+                meeting_datetime += f" {tz_name}"
+
+            # ---------------------------------------------------------
+            # Subject
+            # ---------------------------------------------------------
+            subject = (
+                f"⏰ Reminder: {title} starts "
+                f"in {minutes_until} minutes"
+            )
+
+            # ---------------------------------------------------------
+            # Render reminder template
+            # ---------------------------------------------------------
+            content = email_service.render_template(
+                "meeting_reminder.html",
+                {
+                    "title": "Meeting Reminder",
+                    "header_title": (
+                        f"⏰ {minutes_until} Minute Reminder"
+                    ),
+                    "header_subtitle": title,
+                    "primary_color": "#1e40af",
+                    "primary_color_dark": "#1e3a8a",
+
+                    **LogoService.template_vars(logo_info),
+
+                    "project_name": organization_name,
+                    "organization_name": organization_name,
+                    "organization_short": organization_short,
+                    "support_email": support_email,
+
+                    "participant_name": (
+                        getattr(
+                            participant,
+                            "name",
+                            "Participant",
+                        )
+                        or "Participant"
+                    ),
+
+                    "meeting_title": title,
+                    "meeting_description": description,
+
+                    "time_until": (
+                        f"{minutes_until} minutes"
+                    ),
+
+                    "meeting_datetime": meeting_datetime,
+
+                    "meeting_date": meeting_date,
+                    "start_time": formatted_start_time,
+                    "end_time": formatted_end_time,
+
+                    "platform": platform,
+                    "location": location_text,
+
+                    "meeting_link": meeting_link,
+                    "meeting_detail_link": NotificationService.meeting_url(meeting.id),
+
+                    "year": datetime.now().year,
+                },
+            )
+
+            if not content:
+                raise RuntimeError(
+                    "Meeting reminder template rendered empty content"
+                )
+
+            # ---------------------------------------------------------
+            # Create PENDING notification record
+            # ---------------------------------------------------------
+            notification_record = (
+                await NotificationService.create_notification_record(
+                    db=db,
+                    channel=NotificationChannel.EMAIL,
+                    recipient=recipient,
+                    recipient_name=(
+                        getattr(
+                            participant,
+                            "name",
+                            None,
+                        )
+                    ),
+                    content=content,
+                    subject=subject,
+                    category=(
+                        NotificationCategory.MEETING_NOTIFICATION
+                    ),
+                    template_name="meeting_reminder",
+                    meeting_id=meeting.id,
+                    participant_id=participant.id,
+                    user_id=getattr(meeting, "created_by_id", None),
+                    status=NotificationStatus.PENDING,
+                    extra_data={
+                        "meeting_title": title,
+                        "meeting_date": meeting_date,
+                        "minutes_until": minutes_until,
+                        "organization": organization_name,
+                        "logo_used": logo_info is not None,
+                    },
+                )
+            )
+
+            # ---------------------------------------------------------
+            # Send through the notification sender abstraction
+            # ---------------------------------------------------------
+            sender = CHANNEL_SENDERS.get(
+                NotificationChannel.EMAIL
+            )
+
+            if not sender:
+                error_message = (
+                    "Email notification sender is not configured"
+                )
+
+                await NotificationService.update_notification_status(
+                    db=db,
+                    notification_id=notification_record.id,
+                    status=NotificationStatus.FAILED,
+                    error_message=error_message,
+                )
+
+                return {
+                    "success": False,
+                    "error": error_message,
+                    "notification_id": str(
+                        notification_record.id
+                    ),
+                }
+
+            send_result = await sender.send(
+                recipient=recipient,
+                subject=subject,
+                content=content,
+                logo_info=logo_info,
+            )
+
+            # ---------------------------------------------------------
+            # Successful delivery
+            # ---------------------------------------------------------
+            if send_result.success:
+                await NotificationService.update_notification_status(
+                    db=db,
+                    notification_id=notification_record.id,
+                    status=NotificationStatus.SUCCESSFUL,
+                    provider_message_id=(
+                        send_result.provider_message_id
+                    ),
+                    sent_at=datetime.now(),
+                )
+
+                logger.info(
+                    f"✅ Meeting reminder sent to "
+                    f"{recipient} for '{title}' "
+                    f"({minutes_until} minutes before meeting)"
+                )
+
+                return {
+                    "success": True,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "notification_id": str(
+                        notification_record.id
+                    ),
+                    "minutes_until": minutes_until,
+                }
+
+            # ---------------------------------------------------------
+            # Failed delivery
+            # ---------------------------------------------------------
+            error_message = (
+                send_result.error
+                or "Email sender returned failure"
+            )
+
+            await NotificationService.update_notification_status(
+                db=db,
+                notification_id=notification_record.id,
+                status=NotificationStatus.FAILED,
+                error_message=error_message,
+                provider_message_id=(
+                    send_result.provider_message_id
+                ),
+            )
+
+            logger.warning(
+                f"⚠️ Meeting reminder failed for "
+                f"{recipient}: {error_message}"
+            )
+
+            return {
+                "success": False,
+                "error": error_message,
+                "notification_id": str(
+                    notification_record.id
+                ),
+            }
+
+        except Exception as e:
+            logger.error(
+                f"❌ Error sending meeting reminder: {e}",
+                exc_info=True,
+            )
+
+            if notification_record:
+                try:
+                    await NotificationService.update_notification_status(
+                        db=db,
+                        notification_id=notification_record.id,
+                        status=NotificationStatus.FAILED,
+                        error_message=str(e),
+                    )
+                except Exception:
+                    logger.error(
+                        "❌ Failed to update reminder "
+                        "notification failure status",
+                        exc_info=True,
+                    )
+
+            return {
+                "success": False,
+                "error": str(e),
+                "notification_id": (
+                    str(notification_record.id)
+                    if notification_record
+                    else None
+                ),
+            }        

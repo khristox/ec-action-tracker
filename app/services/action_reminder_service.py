@@ -18,6 +18,7 @@ from jinja2 import Environment, FileSystemLoader
 from app.models.meetings.action_tracker import MeetingAction, ActionImplementer
 from app.models.notification import Notification, NotificationChannel, NotificationStatus, NotificationCategory
 from app.services.email_service import EmailService
+from app.services.notification_service import NotificationService
 
 logger = logging.getLogger(__name__)
 
@@ -227,21 +228,21 @@ class ActionReminderService:
             self.db.add(notification)
             await self.db.flush()
             
-            # Direct await on Async EmailService using matching parameter names
-            success = await self.email_service.send_email(
+            result = await self.email_service.send_email(
                 to_email=impl_info["email"],
                 subject=notification.subject,
-                html_content=html_content
+                html_content=html_content,
             )
-            
-            if success:
+            ok = bool(result.get("success")) if isinstance(result, dict) else bool(result)
+
+            if ok:
                 notification.status = NotificationStatus.SUCCESSFUL
                 notification.sent_at = datetime.now(timezone.utc)
-                logger.info(f"✅ Email sent to {impl_info['email']}")
             else:
                 notification.status = NotificationStatus.FAILED
-                notification.error_message = "Email Service dispatch returned False"
-                logger.error(f"❌ Email dispatch failed for {impl_info['email']}")
+                notification.error_message = (
+                    result.get("message") if isinstance(result, dict) else None
+                ) or "Email dispatch failed"
 
             await self.db.commit()
             return notification
@@ -301,9 +302,7 @@ class ActionReminderService:
         return priority_classes.get(priority, "medium")
 
     def _build_action_url(self, action: MeetingAction) -> str:
-        base_url = os.getenv("FRONTEND_BASE_URL", "https://app.ecactiontracker.com")
-        return f"{base_url}/actions/{action.id}"
+        return NotificationService.action_url(action.id)
 
     def _build_unsubscribe_url(self) -> str:
-        base_url = os.getenv("FRONTEND_BASE_URL", "https://app.ecactiontracker.com")
-        return f"{base_url}/settings/notifications"
+        return f"{NotificationService.get_frontend_url()}/settings/notifications"

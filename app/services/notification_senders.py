@@ -29,7 +29,7 @@ class BaseSender(ABC):
     supports_open_tracking: bool = False
 
     @abstractmethod
-    async def send(self, recipient: str, subject: Optional[str], content: str) -> SendResult:
+    async def send(self, recipient: str, subject: Optional[str], content: str, logo_info: Optional[dict] = None) -> SendResult:
         ...
 
 
@@ -37,12 +37,25 @@ class EmailSender(BaseSender):
     channel = NotificationChannel.EMAIL
     supports_open_tracking = True
 
-    async def send(self, recipient: str, subject: Optional[str], content: str) -> SendResult:
+    async def send(self, recipient: str, subject: Optional[str], content: str, logo_info: Optional[dict] = None) -> SendResult:
         try:
-            success = await email_service.send_email(recipient, subject or "", content)
-            if success:
-                return SendResult(success=True)
-            return SendResult(success=False, error="SMTP send failed (see server logs)")
+            result = await email_service.send_email(
+                to_email=recipient,
+                subject=subject or "",
+                html_content=content,
+                logo_info=logo_info
+            )
+
+            if result.get("success", False):
+                return SendResult(
+                    success=True,
+                    provider_message_id=None,
+                )
+
+            return SendResult(
+                success=False,
+                error=result.get("message", "SMTP send failed (see server logs)")
+            )
         except Exception as e:
             logger.error(f"❌ EmailSender failed for {recipient}: {e}", exc_info=True)
             return SendResult(success=False, error=str(e))
@@ -59,7 +72,7 @@ class SmsSender(BaseSender):
     channel = NotificationChannel.SMS
     supports_open_tracking = False
 
-    async def send(self, recipient: str, subject: Optional[str], content: str) -> SendResult:
+    async def send(self, recipient: str, subject: Optional[str], content: str, logo_info: Optional[dict] = None) -> SendResult:
         logger.warning(f"SMS channel not yet configured - would send to {recipient}: {content[:80]}")
         return SendResult(success=False, error="SMS channel not yet implemented")
 
@@ -69,7 +82,7 @@ class WhatsAppSender(BaseSender):
     channel = NotificationChannel.WHATSAPP
     supports_open_tracking = False
 
-    async def send(self, recipient: str, subject: Optional[str], content: str) -> SendResult:
+    async def send(self, recipient: str, subject: Optional[str], content: str, logo_info: Optional[dict] = None) -> SendResult:
         logger.warning(f"WhatsApp channel not yet configured - would send to {recipient}: {content[:80]}")
         return SendResult(success=False, error="WhatsApp channel not yet implemented")
 
